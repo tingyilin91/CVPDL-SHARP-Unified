@@ -1,0 +1,23 @@
+# Core dependencies (install official apple/ml-sharp + CUDA PyTorch + gsplat first)
+# See: https://github.com/apple/ml-sharp
+click>=8.1
+numpy>=1.24
+opencv-python>=4.8
+pillow>=10.0
+scipy>=1.11
+imageio>=2.31
+imageio-ffmpeg>=0.4.9
+
+# Evaluation metrics (WildRGB-D comparison & 4-way ablation)
+piq>=0.8.0
+
+# Stage 1: Foreground 360° side completion (sharp-side-completion / Zero123++ v1.2)
+diffusers>=0.30
+transformers>=4.40
+accelerate>=0.30
+rembg>=2.0.50
+onnxruntime>=1.17
+
+# Stage 2: 2D background inpainting backends (install the one(s) you use):
+# simple-lama-inpainting   # recommended fast automatic backend for Stage 2 pure background (--inpaint-backend lama)
+# google-genai             # optional Gemini Image Editing API (--inpaint-backend gemini)

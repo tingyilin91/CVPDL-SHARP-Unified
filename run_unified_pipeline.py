@@ -1,0 +1,394 @@
+"""Unified Foreground-Background Decoupled Generative Completion for Apple SHARP.
+
+Combines:
+  Stage 0: Apple SHARP single-image 3DGS baseline G0 (fp16)
+  Stage 1: Foreground Object 360° Side Completion (sharp-side-completion: Zero123++ + 6-view SHARP + Joint ICP + 3% dedup)
+  Stage 2: Background Disocclusion & Streaky Repair (CVPDL: iterative remaining-hole mask + 2D Inpainting + Recursive SHARP)
+  Stage 3: Unified Tag-Aware Joint gsplat Refinement (protects G0 front surface & Stage-1 FG; locks Frame-0 anchor)
+
+Why FG -> BG decoupled order works so well:
+  - Stage 1 fills the foreground object's unseen sides & back (60°–120° self-occlusion).
+  - Stage 2 then renders G_fg: the foreground object is ALREADY solid, so remaining masks
+    are almost purely background disocclusion (table/wall/floor), making even fast local
+    inpainting (e.g. LaMa) much cleaner and fully automatic!
+  - Point tags (0=G0, 1=FG, 2=BG) ensure Stage 2 never prunes or erodes Stage-1 FG points.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import click
+import cv2
+import numpy as np
+import torch
+
+from sharp.cli.predict import predict_image
+from sharp.utils import io
+from sharp.utils import logging as logging_utils
+from sharp.utils.gaussians import Gaussians3D, SceneMetaData, load_ply, save_ply
+
+from compare_plys_wildrgbd import _render_multi_orbit_mp4
+from cvpdl_utils import squeeze_gs
+from fg_side_completion import ForegroundCompletionResult, run_foreground_side_completion
+from run_multiview_pipeline import _estimate_scene_pivot, _load_sharp_predictor, run_multiview_pipeline
+
+LOGGER = logging.getLogger(__name__)
+
+
+@dataclass
+class UnifiedPipelineResult:
+    g0: Gaussians3D
+    g_fg: Gaussians3D | None
+    g_final: Gaussians3D
+    meta: SceneMetaData
+    fg_result: ForegroundCompletionResult | None
+    pivot: torch.Tensor
+    report: dict
+
+
+def run_unified_pipeline(
+    g0: Gaussians3D,
+    meta: SceneMetaData,
+    rgb0: np.ndarray,
+    output_dir: Path,
+    sharp_net: torch.nn.Module,
+    sharp_predictor: torch.nn.Module,
+    stem: str = "scene",
+    enable_fg: bool = True,
+    enable_bg: bool = True,
+    object_mask_np: np.ndarray | None = None,
+    input_elev: float | None = None,
+    zp_steps: int = 36,
+    zp_seed: int = 0,
+    regenerate_fg: bool = False,
+    inpaint_backend: str = "lama",
+    manual_inpaint_dir: Path | None = None,
+    inpaint_prompt: str | None = None,
+    inpaint_neg_prompt: str | None = None,
+    inpaint_steps: int | None = None,
+    inpaint_guidance: float | None = None,
+    gemini_model: str = "gemini-2.5-flash-image",
+    gemini_api_key: str | None = None,
+    view_mode: str = "orbit",
+    max_disparity: float = 0.25,
+    orbit_yaws: list[float] | None = None,
+    orbit_pitch: float = 0.0,
+    sort_by_angle: bool = True,
+    tau_alpha: float = 0.90,
+    ratio_thresh: float = 15.0,
+    min_mask_ratio: float = 0.002,
+    iterative: bool = True,
+    steps: int = 150,
+    front_dedup_ratio: float = 0.03,
+    refine_fg_colors: bool = False,
+    render_orbit_compare: bool = True,
+    demo_yaw_range: float = 60.0,
+) -> UnifiedPipelineResult:
+    """Execute Stage 1 (FG) -> Stage 2 (BG) -> Stage 3 (Joint gsplat) on `g0`."""
+    device = g0.mean_vectors.device
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (W, H) = meta.resolution_px
+    f0 = float(meta.focal_length_px)
+
+    t_all = time.time()
+    timings: dict[str, float] = {}
+
+    # ------------------------------------------------------------------
+    # Stage 1: Foreground Object 360° Side Completion (sharp-side-completion)
+    # ------------------------------------------------------------------
+    fg_res: ForegroundCompletionResult | None = None
+    g_stage1 = g0
+    base_tags = torch.zeros(int(squeeze_gs(g0)[0].shape[0]), dtype=torch.long, device=device)
+    active_obj_mask = object_mask_np
+    pivot_override = None
+
+    if enable_fg:
+        LOGGER.info("========== [Stage 1] Foreground 360° Side Completion (Zero123++) ==========")
+        fg_res = run_foreground_side_completion(
+            g0=g0,
+            rgb0=rgb0,
+            f0=f0,
+            sharp_net=sharp_net,
+            sharp_predictor=sharp_predictor,
+            out_dir=output_dir / "stage1_fg",
+            object_mask_np=object_mask_np,
+            input_elev=input_elev,
+            zp_steps=zp_steps,
+            seed=zp_seed,
+            dedup_ratio=front_dedup_ratio,
+            regenerate=regenerate_fg,
+        )
+        g_stage1 = fg_res.g_fg
+        base_tags = fg_res.point_tags
+        active_obj_mask = fg_res.mask0
+        pivot_override = fg_res.c0
+        timings["stage1_fg"] = fg_res.timings.get("stage1_total", 0.0)
+    else:
+        LOGGER.info("[Stage 1] 已跳過（--no-fg）")
+
+    # ------------------------------------------------------------------
+    # Stage 2 & 3: Background Disocclusion Repair + Unified Joint gsplat Refinement
+    # ------------------------------------------------------------------
+    bg_report = None
+    g_final = g_stage1
+
+    if enable_bg:
+        LOGGER.info("========== [Stage 2 & 3] Background Disocclusion (CVPDL) + Joint gsplat ==========")
+        t_bg = time.time()
+        g_final, bg_report = run_multiview_pipeline(
+            orig_gs_gpu=g_stage1,
+            orig_meta=meta,
+            output_dir=output_dir / "stage2_bg",
+            sharp_ckpt=None,
+            inpaint_backend=inpaint_backend,
+            manual_inpaint_dir=manual_inpaint_dir,
+            inpaint_prompt=inpaint_prompt,
+            inpaint_neg_prompt=inpaint_neg_prompt,
+            inpaint_steps=inpaint_steps,
+            inpaint_guidance=inpaint_guidance,
+            gemini_model=gemini_model,
+            gemini_api_key=gemini_api_key,
+            view_mode=view_mode,
+            max_disparity=max_disparity,
+            orbit_yaws=orbit_yaws or [-30.0, 30.0, -60.0, 60.0],
+            orbit_pitch=orbit_pitch,
+            sort_by_angle=sort_by_angle,
+            poses_json=None,
+            object_mask_np=active_obj_mask,
+            tau_alpha=tau_alpha,
+            ratio_thresh=ratio_thresh,
+            min_mask_ratio=min_mask_ratio,
+            iterative=iterative,
+            steps=steps,
+            prune_mode="frustum",
+            unfreeze_mask_opacity=True,
+            front_dedup_ratio=front_dedup_ratio,
+            protect_front_surface=True,
+            protect_front_opacity=True,
+            base_point_tags=base_tags,
+            pivot_override=pivot_override,
+            refine_fg_colors=refine_fg_colors,
+            render_video=False,
+            stem=f"{stem}_unified",
+            sharp_net_and_wrapper=(sharp_net, sharp_predictor),
+        )
+        timings["stage2_3_bg_joint"] = round(time.time() - t_bg, 2)
+    else:
+        LOGGER.info("[Stage 2 & 3] 已跳過（--no-bg）")
+
+    # Save final unified .ply at top level
+    final_ply = output_dir / f"{stem}_unified.ply"
+    save_ply(g_final.to("cpu"), f0, (H, W), final_ply)
+    LOGGER.info("已輸出最終整合 3DGS: %s", final_ply)
+
+    pivot = (
+        pivot_override.to(device)
+        if pivot_override is not None
+        else _estimate_scene_pivot(g0, f0, W, H, object_mask_np=active_obj_mask)
+    )
+
+    # Render 3-panel (or 2-panel) side-by-side orbit demo video
+    if render_orbit_compare:
+        t_vid = time.time()
+        methods_vid = {"SHARP": g0}
+        order = ["SHARP"]
+        if fg_res is not None:
+            methods_vid["+FG (Zero123++)"] = fg_res.g_fg
+            order.append("+FG (Zero123++)")
+        if enable_bg:
+            label = f"+FG+BG ({inpaint_backend})" if enable_fg else f"+BG ({inpaint_backend})"
+            methods_vid[label] = g_final
+            order.append(label)
+
+        _render_multi_orbit_mp4(
+            methods_gpu=methods_vid,
+            method_order=order,
+            meta=meta,
+            pivot=pivot,
+            output_path=output_dir / f"{stem}_unified_orbit_compare.mp4",
+            yaw_range=demo_yaw_range,
+            num_frames=120,
+            fps=30,
+        )
+        timings["render_video"] = round(time.time() - t_vid, 2)
+
+    timings["total"] = round(time.time() - t_all, 2)
+    report = {
+        "stem": stem,
+        "enable_fg": enable_fg,
+        "enable_bg": enable_bg,
+        "inpaint_backend": inpaint_backend if enable_bg else None,
+        "view_mode": view_mode,
+        "orbit_yaws": orbit_yaws,
+        "refine_fg_colors": refine_fg_colors,
+        "final_ply": str(final_ply),
+        "n_gaussians": {
+            "g0": int(squeeze_gs(g0)[0].shape[0]),
+            "stage1_fg": int(squeeze_gs(fg_res.g_fg)[0].shape[0]) if fg_res is not None else None,
+            "final": int(squeeze_gs(g_final)[0].shape[0]),
+        },
+        "stage1_align_metrics": fg_res.align_metrics if fg_res is not None else None,
+        "stage2_bg_summary": bg_report["fusion_summary"] if bg_report is not None else None,
+        "timings_sec": timings,
+    }
+    (output_dir / "unified_summary.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    return UnifiedPipelineResult(
+        g0=g0,
+        g_fg=fg_res.g_fg if fg_res is not None else None,
+        g_final=g_final,
+        meta=meta,
+        fg_result=fg_res,
+        pivot=pivot,
+        report=report,
+    )
+
+
+@click.command()
+@click.option("--image", type=click.Path(exists=True, path_type=Path), required=True, help="輸入單張原始圖片")
+@click.option("--sharp-ckpt", type=click.Path(exists=True, path_type=Path), default=None, help="SHARP 權重 .pt（未填則自動下載官方權重）")
+@click.option("--focal-px", type=float, default=None, help="選配覆寫輸入圖焦距（像素）")
+@click.option("--object-mask", type=click.Path(exists=True, path_type=Path), default=None, help="選配前景物體遮罩圖（未填則由 rembg 自動偵測）")
+@click.option("-o", "--output-dir", type=click.Path(file_okay=False, path_type=Path), required=True)
+# Modular stage toggles
+@click.option("--enable-fg/--no-fg", default=True, show_default=True, help="啟用 Stage 1：Zero123++ 前景物體 360° 補全")
+@click.option("--enable-bg/--no-bg", default=True, show_default=True, help="啟用 Stage 2 & 3：CVPDL 背景破洞修補 + 聯合 gsplat 微調")
+# Stage 1 options
+@click.option("--input-elev", type=float, default=None, help="輸入相機仰角（度），未填自動搜尋")
+@click.option("--zp-steps", type=int, default=36, show_default=True, help="Zero123++ 去噪步數")
+@click.option("--zp-seed", type=int, default=0, show_default=True)
+@click.option("--regenerate-fg", is_flag=True, help="忽略 stage1_fg/fg_cache.pt 重跑 Zero123++")
+# Stage 2 & 3 options
+@click.option(
+    "--inpaint-backend",
+    type=click.Choice(["lama", "sdxl", "flux", "gemini", "manual"], case_sensitive=False),
+    default="lama",
+    show_default=True,
+    help="Stage 2 背景修補後端（因前景已由 Stage 1 補實，lama 全自動即相當乾淨）",
+)
+@click.option("--manual-inpaint-dir", type=click.Path(file_okay=False, path_type=Path), default=None)
+@click.option("--inpaint-prompt", type=str, default=None)
+@click.option("--inpaint-neg-prompt", type=str, default=None)
+@click.option("--inpaint-steps", type=int, default=None)
+@click.option("--inpaint-guidance", type=float, default=None)
+@click.option("--gemini-model", type=str, default="gemini-2.5-flash-image", show_default=True)
+@click.option("--gemini-api-key", type=str, default=None)
+@click.option("--view-mode", type=click.Choice(["orbit", "anchors"], case_sensitive=False), default="orbit", show_default=True)
+@click.option("--max-disparity", type=float, default=0.25, show_default=True)
+@click.option("--orbit-yaws", type=str, default="-30,30,-60,60", show_default=True)
+@click.option("--orbit-pitch", type=float, default=0.0, show_default=True)
+@click.option("--sort-by-angle/--keep-yaw-order", default=True, show_default=True)
+@click.option("--iterative/--batch", default=True, show_default=True)
+@click.option("--steps", type=int, default=150, show_default=True, help="Stage 3 聯合 gsplat 接縫微調步數")
+@click.option("--front-dedup-ratio", type=float, default=0.03, show_default=True)
+@click.option("--refine-fg-colors/--freeze-fg-colors", default=False, show_default=True, help="微調時是否對 Stage-1 前景做極輕量調色 (lr=0.002)")
+@click.option("--render-video/--no-render-video", default=True, show_default=True)
+@click.option("--demo-yaw-range", type=float, default=60.0, show_default=True)
+def main(
+    image: Path,
+    sharp_ckpt: Path | None,
+    focal_px: float | None,
+    object_mask: Path | None,
+    output_dir: Path,
+    enable_fg: bool,
+    enable_bg: bool,
+    input_elev: float | None,
+    zp_steps: int,
+    zp_seed: int,
+    regenerate_fg: bool,
+    inpaint_backend: str,
+    manual_inpaint_dir: Path | None,
+    inpaint_prompt: str | None,
+    inpaint_neg_prompt: str | None,
+    inpaint_steps: int | None,
+    inpaint_guidance: float | None,
+    gemini_model: str,
+    gemini_api_key: str | None,
+    view_mode: str,
+    max_disparity: float,
+    orbit_yaws: str,
+    orbit_pitch: float,
+    sort_by_angle: bool,
+    iterative: bool,
+    steps: int,
+    front_dedup_ratio: float,
+    refine_fg_colors: bool,
+    render_video: bool,
+    demo_yaw_range: float,
+):
+    logging_utils.configure(logging.INFO)
+    if not torch.cuda.is_available():
+        LOGGER.error("本統一管線需要 CUDA GPU。")
+        raise SystemExit(1)
+
+    device = torch.device("cuda")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stem = image.stem
+
+    rgb0, _, f_exif = io.load_rgb(image)
+    f0 = float(focal_px) if focal_px is not None else float(f_exif)
+    h0, w0 = rgb0.shape[:2]
+
+    obj_mask_np = None
+    if object_mask is not None:
+        obj_mask_np = cv2.imread(str(object_mask), cv2.IMREAD_GRAYSCALE) > 127
+
+    sharp_net, sharp_predictor = _load_sharp_predictor(sharp_ckpt, device, use_fp16=True)
+    base_ply = output_dir / f"{stem}_stage0_sharp.ply"
+    if base_ply.exists():
+        g0_cpu, meta = load_ply(base_ply)
+        g0 = g0_cpu.to(device)
+        LOGGER.info("已載入快取的 Stage 0 SHARP .ply: %s", base_ply)
+    else:
+        LOGGER.info("[Stage 0] 推論原始 SHARP 場景: %s (%dx%d, f_px=%.1f)", image.name, w0, h0, f0)
+        g0 = predict_image(sharp_predictor, rgb0, f0, device)
+        save_ply(g0.to("cpu"), f0, (h0, w0), base_ply)
+        _, meta = load_ply(base_ply)
+
+    yaws = [float(x.strip()) for x in orbit_yaws.split(",") if x.strip()]
+    res = run_unified_pipeline(
+        g0=g0,
+        meta=meta,
+        rgb0=rgb0,
+        output_dir=output_dir,
+        sharp_net=sharp_net,
+        sharp_predictor=sharp_predictor,
+        stem=stem,
+        enable_fg=enable_fg,
+        enable_bg=enable_bg,
+        object_mask_np=obj_mask_np,
+        input_elev=input_elev,
+        zp_steps=zp_steps,
+        zp_seed=zp_seed,
+        regenerate_fg=regenerate_fg,
+        inpaint_backend=inpaint_backend.lower(),
+        manual_inpaint_dir=manual_inpaint_dir,
+        inpaint_prompt=inpaint_prompt,
+        inpaint_neg_prompt=inpaint_neg_prompt,
+        inpaint_steps=inpaint_steps,
+        inpaint_guidance=inpaint_guidance,
+        gemini_model=gemini_model,
+        gemini_api_key=gemini_api_key,
+        view_mode=view_mode.lower(),
+        max_disparity=max_disparity,
+        orbit_yaws=yaws,
+        orbit_pitch=orbit_pitch,
+        sort_by_angle=sort_by_angle,
+        iterative=iterative,
+        steps=steps,
+        front_dedup_ratio=front_dedup_ratio,
+        refine_fg_colors=refine_fg_colors,
+        render_orbit_compare=render_video,
+        demo_yaw_range=demo_yaw_range,
+    )
+    LOGGER.info("全部完成！耗時: %s", json.dumps(res.report["timings_sec"], ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
