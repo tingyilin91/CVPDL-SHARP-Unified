@@ -1,0 +1,20 @@
+# 開發環境使用的版本
+# PyTorch 請另外依 CUDA 版本安裝，例如：
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+# SHARP 請另外安裝：git clone https://github.com/apple/ml-sharp.git && pip install -e ./ml-sharp
+#   （會一併安裝 timm、pillow-heif 等 SHARP 自己的相依套件）
+
+gsplat==1.5.3
+diffusers==0.43.0
+transformers==5.25.1
+accelerate==1.16.0
+bitsandbytes==0.51.0
+safetensors==0.8.0
+peft==0.22.0
+huggingface_hub==2.5.0
+numpy==2.3.3
+scipy==1.16.2
+pillow==11.3.0
+opencv-python-headless==5.1.0.95
+matplotlib==3.10.6
+imageio==2.37.0
