@@ -169,6 +169,16 @@ python eval_wildrgbd_unified.py --scenes 10 --methods sharp,demo --preset demo-8
 - 小於 15° 的目標角度容許誤差是 30%（最少 1°），且不會選到輸入影格本身。
 - `results.json` 已有的場景會被跳過，加新方法時請換新的輸出資料夾。
 
+### 6b. 小角度評測：SHARP vs 最小模式 final（筆電一鍵）
+```bat
+scripts\run_eval_wild.cmd
+```
+- 場景 `scene_016`–`scene_025`、目標角度 5/12/30°（檔頭 `SCENES`、`ANGLES` 可改）；每個目標角度選最接近的 GT 影格，表上印實際角度。
+- 資料：`DATA=data\wildrgbd`（同 `eval_wildrgbd_unified.py` 的預設）；缺的影格用 range request 從 Hugging Face 抓，不下載整包。
+- 指標：全畫面 LPIPS、DISTS（主）、PSNR（次）與 coverage；`results.json` 另存物件遮罩範圍的分數。repo 沒有「GT 有效區域」遮罩，所以沒有那一欄。
+- 一次跑一個場景；每個場景的 SHARP 與 final `.ply` 都存起來，`results.json` 每跑完一個場景就存。當掉後再跑同一個指令會跳過完成的場景；某場景出錯會記在 `errors.json`、繼續下一個，下次重跑。
+- 輸出（`outputs\eval_wild_min`）：`eval_summary.txt`（每場景×角度×方法一行，再來每個角度的平均±標準差與 final−SHARP 配對差），`<scene>_pm12.jpg`（SHARP/final 在 ±12°），`<scene>_gt_compare.jpg`（GT/SHARP/final）。
+
 ## 7. 還沒驗證的地方（雲端沒有 GPU）
 - CPU 測試涵蓋第 2–8 步的幾何與流程、顯存工具（量化選擇、模型輪替、峰值紀錄、prompt 快取）與 preset；
   接 SHARP、gsplat 與真模型的程式只確認過能編譯。
