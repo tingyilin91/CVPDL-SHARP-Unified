@@ -94,6 +94,11 @@ class LayeredConfig:
     streak_remove: bool = False
     streak_gap_rel: float = 0.03
     compare_variants: bool = False  # pipeline renders no seam / A (generated seam) / A+B (streaks removed)
+    # v7: keep a seam point only where the scene without seam points leaves a hole on the orbit
+    # (laptop v6: the full seam closed 113 border px at +12 deg but drew dark blobs over the corks)
+    seam_target: bool = False
+    seam_target_alpha: float = 0.5  # hole = accumulated alpha below this (as the coverage metric)
+    seam_target_dilate_px: int = 1  # ... grown by this much (gsplat samples pixel centres half a pixel off)
     outpaint_edge_guard: bool = False  # shrink/drop margin splats that would show through soft SHARP edges at 0 deg
     outpaint_depth_bias: float = 0.0
     outpaint_smooth_px: int = 0  # box-smooth the outpaint depth (inverse depth) so the margin does not crack
@@ -123,6 +128,7 @@ class LayeredResult:
     images: dict = field(default_factory=dict)  # debug images / masks
     keep: np.ndarray | None = None  # False: SHARP Gaussians removed as streaks (kept in `scene` for the variants)
     groups: np.ndarray | None = None  # 0 SHARP, 1 seam, 2 outpaint, 3 other generated
+    final_keep: np.ndarray | None = None  # what the final scene renders (v7: seam points only in holes)
 
 
 def _pixel_map(xyz: np.ndarray, K: np.ndarray, width: int, height: int) -> np.ndarray:
@@ -491,12 +497,59 @@ def run_layered_core(
     keep_all[:n_before] = alive
     if cfg.streak_remove:
         images["streaks_removed"] = _pixel_map(scene.means[:n_before][~alive], K, W, H)
-    return LayeredResult(scene=scene, tags=tags, report=rep, images=images, keep=keep_all, groups=groups)
+    final_keep = keep_all.copy()
+    if cfg.seam_target and (groups == 1).any():
+        t1 = time.time()
+        sid = np.flatnonzero(groups == 1)
+        sel, rep["seam_target"] = seam_in_holes(
+            scene, keep_all & (groups != 1), sid, K, W, H, poses, rep["orbit_yaws"], cfg.seam_target_alpha, cfg.seam_target_dilate_px
+        )
+        final_keep[sid[~sel]] = False
+        rep["seam_target"]["seconds"] = round(time.time() - t1, 2)
+        images["seam_targeted"] = _pixel_map(scene.means[sid[sel]], K, W, H)
+    return LayeredResult(scene=scene, tags=tags, report=rep, images=images, keep=keep_all, groups=groups, final_keep=final_keep)
 
 
-def variant_keep(groups: np.ndarray, keep: np.ndarray) -> dict:
-    """Which Gaussians each comparison variant renders: outpaint only, + generated seam, + streak removal."""
-    return {"no_seam": groups != 1, "A_only": np.ones(len(groups), bool), "A_B": np.asarray(keep, bool).copy()}
+def seam_in_holes(scene: SceneArrays, base: np.ndarray, seam_idx: np.ndarray, K, W: int, H: int, poses, yaws,
+                  alpha_thresh: float = 0.5, dilate_px: int = 1) -> tuple[np.ndarray, dict]:
+    """Which seam points land in a hole (alpha < alpha_thresh) of the `base` scene at any orbit pose."""
+    from .alpha_render import alpha_map
+
+    sel = np.zeros(len(seam_idx), bool)
+    rep = dict(n_seam=int(len(seam_idx)), hole_px={})
+    sm, ss, sq = scene.means[base], scene.scales[base], scene.quats[base]
+    so = scene.opacities[base]
+    for yaw, w2c in zip(yaws, poses):
+        uv, z = project(scene.means[seam_idx], K, w2c)
+        u, v = np.round(uv[:, 0]).astype(np.int64), np.round(uv[:, 1]).astype(np.int64)
+        inside = (z > 1e-6) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
+        if not inside.any():
+            rep["hole_px"][f"{yaw:+.0f}"] = 0
+            continue
+        at = np.zeros((H, W), bool)
+        at[v[inside], u[inside]] = True
+        only = dilate(at, max(dilate_px, 0) + 1)
+        a = alpha_map(sm, ss, sq, so, K, W, H, w2c=w2c, only=only)
+        holes = only & (a < alpha_thresh)
+        rep["hole_px"][f"{yaw:+.0f}"] = int(holes.sum())
+        hd = dilate(holes, dilate_px) if dilate_px > 0 else holes
+        sel[inside] |= hd[v[inside], u[inside]]
+    rep["n_kept"] = int(sel.sum())
+    return sel, rep
+
+
+def variant_keep(groups: np.ndarray, keep: np.ndarray, final_keep: np.ndarray | None = None) -> dict:
+    """Which Gaussians each comparison variant renders.
+
+    no_seam: outpaint only (all SHARP); A_only: + generated seam; A_B: + streak removal;
+    B_only: streak removal, no seam; final (v7, with final_keep): B_only + the seam points that land in holes.
+    """
+    keep = np.asarray(keep, bool)
+    out = {"no_seam": groups != 1, "A_only": np.ones(len(groups), bool), "A_B": keep.copy()}
+    if final_keep is not None:
+        out["B_only"] = keep & (groups != 1)
+        out["final"] = np.asarray(final_keep, bool).copy()
+    return out
 
 
 def _neighbour_sigma_px(scene: SceneArrays, alive: np.ndarray, ref: np.ndarray, band: np.ndarray, K, W: int, H: int, steps: int) -> np.ndarray:

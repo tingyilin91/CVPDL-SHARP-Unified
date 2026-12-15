@@ -224,7 +224,8 @@ def run_layered_completion(
     else:
         g_final = _from_arrays(g_in, res.scene, meta.color_space, device)
     tags_out = res.tags
-    removes = res.keep is not None and not res.keep.all()
+    final = res.final_keep if res.final_keep is not None else res.keep
+    removes = final is not None and not final.all()
     wants_variants = cfg.compare_variants and variants_out is not None and res.groups is not None
     if removes or wants_variants:
         from cvpdl_utils import subset_gs
@@ -233,11 +234,11 @@ def run_layered_completion(
 
         g_all = g_final
         if wants_variants:
-            for name, k in variant_keep(res.groups, res.keep).items():
+            for name, k in variant_keep(res.groups, res.keep, res.final_keep if cfg.seam_target else None).items():
                 variants_out[name] = subset_gs(g_all, torch.from_numpy(k).to(device))
-        if removes:  # A+B: SHARP's streak Gaussians removed
-            g_final = subset_gs(g_all, torch.from_numpy(res.keep).to(device))
-            tags_out = res.tags[res.keep]
+        if removes:  # streak Gaussians removed (v6), seam points only in holes (v7)
+            g_final = subset_gs(g_all, torch.from_numpy(final).to(device))
+            tags_out = res.tags[final]
     report = dict(res.report, layout=json.loads(layout_to_json(layout)), seconds_total=round(time.time() - t0, 2))
     report["vram"] = dict(peak_gb=memlog.as_dict(), flux=flux.choice, gpu_events=slot.events)
     report["tag_counts"] = {int(k): int(v) for k, v in zip(*np.unique(tags_out, return_counts=True))}

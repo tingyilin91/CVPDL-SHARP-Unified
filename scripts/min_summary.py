@@ -69,6 +69,18 @@ def build_summary(out: Path, pytest_rc: int, run_rc: int | None, pytest_log: Pat
         lines.append(f"variant {name}: low_alpha -12/+12={la_.get('-12')}/{la_.get('+12')}, "
                      f"0deg changed/max={zv_.get('changed_px')}/{zv_.get('max_abs')}, "
                      f"edge hf={_f(e, 'hf')} holes={_f(e, 'low_alpha')}, border hf={_f(b, 'hf')} holes={_f(b, 'low_alpha')}")
+    st = rep.get("seam_target")
+    if st:
+        lines.append(f"seam target: kept {st.get('n_kept')}/{st.get('n_seam')} seam points (only where the scene without them has holes), "
+                     f"hole_px={st.get('hole_px')}")
+    hl = cov.get("hole_location") or {}
+    if hl:
+        def _h(k):
+            r = hl.get(k) or {}
+            sd = r.get("closed_by_seam_side") or {}
+            return (f"{k}: seam closes {r.get('closed_by_seam')} (" + " ".join(f"{s}={n}" for s, n in sd.items() if n) +
+                    f"), streak removal opens {r.get('opened_by_streak_removal')}, final misses {r.get('final_vs_A_B')}")
+        lines.append("holes vs A_B: " + "; ".join(_h(k) for k in ("-12", "+12")))
     la = rep.get("layer_A")
     if la:
         lines.append(f"layer_A: n_lifted={la.get('n_lifted')}, border_soft_px={la.get('border_soft_px')}, "

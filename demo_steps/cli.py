@@ -49,6 +49,8 @@ _OPTS = [
                  help="細帶點不大於旁邊 SHARP 背景點"),
     click.option("--streak-remove/--no-streak-remove", default=False, show_default=True,
                  help="刪掉移動後會變點狀拉絲的 SHARP 點（深度斷層間隙裡、或整顆在畫框外），0° 看得到的不刪"),
+    click.option("--seam-target/--no-seam-target", default=False, show_default=True,
+                 help="v7：細帶點只留在「沒有細帶時軌道上會破洞」的地方（不畫在已有內容上）"),
     click.option("--compare-variants/--no-compare-variants", default=False, show_default=True,
                  help="同一次跑出：只補畫框外 / +細帶 / +刪拉絲，三個版本並排比較"),
     click.option("--outpaint-edge-guard/--no-outpaint-edge-guard", default=False, show_default=True,
@@ -72,7 +74,7 @@ _OPTS = [
 
 DEMO_KEYS = [
     "bg_mode", "preset", "parse_mode", "vlm_model", "vlm_quant", "vlm_thinking", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
-    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "seam_fill", "seam_jump_ratio", "seam_min_alpha", "seam_max_frac", "seam_color", "seam_scale_mult", "seam_scale_match", "streak_remove", "compare_variants", "outpaint_edge_guard", "gen_scale_mult", "outpaint_smooth_px", "outpaint_depth_bias", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
+    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "seam_fill", "seam_jump_ratio", "seam_min_alpha", "seam_max_frac", "seam_color", "seam_scale_mult", "seam_scale_match", "streak_remove", "seam_target", "compare_variants", "outpaint_edge_guard", "gen_scale_mult", "outpaint_smooth_px", "outpaint_depth_bias", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
     "flux_guidance", "prefill", "gen_color_fix", "depth_prior",
 ]
 
@@ -108,6 +110,7 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
         seam_scale_mult=d.get("seam_scale_mult"),
         seam_scale_match=d.get("seam_scale_match", False),
         streak_remove=d.get("streak_remove", False),
+        seam_target=d.get("seam_target", False),
         compare_variants=d.get("compare_variants", False),
         outpaint_edge_guard=d.get("outpaint_edge_guard", False),
         gen_scale_mult=d.get("gen_scale_mult", 0.6),
@@ -147,7 +150,7 @@ PRESETS = {
                          remove_with="lama", shape_depth=False, far_field=False, cut_rubber_sheet=False, back_layer=False,
                          edge_band=False, seam_fill=True, gen_scale_mult=1.5, outpaint_smooth_px=7, outpaint_depth_bias=0.02,
                          outpaint_edge_guard=True, seam_color="generated", seam_scale_mult=1.0, seam_scale_match=True,
-                         streak_remove=True, compare_variants=True),
+                         streak_remove=True, seam_target=True, compare_variants=True),
 }
 
 

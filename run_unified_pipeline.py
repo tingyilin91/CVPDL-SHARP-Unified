@@ -95,6 +95,7 @@ def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: d
         result["variants"] = _variant_metrics(
             {"SHARP": methods[names[0]], **variants}, renderer, intr, w, h, piv, grav, deg, layered_report, out_dir, device
         )
+        result["hole_location"] = result["variants"].pop("_hole_location")
     (out_dir / "coverage_gsplat.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     LOGGER.info(
         "gsplat 覆蓋率（alpha<0.5 的像素）：%s",
@@ -114,10 +115,22 @@ def _variant_metrics(methods: dict, renderer, intr, w: int, h: int, piv, grav, d
         rgb = (out.color[0].permute(1, 2, 0).clamp(0, 1) * 255.0).byte().cpu().numpy()
         return rgb, out.alpha[0].squeeze().float().cpu().numpy()
 
+    from demo_steps.coverage import hole_location
+
     edges_png = out_dir / "seam_edges.png"
     edges = cv2.imread(str(edges_png), cv2.IMREAD_GRAYSCALE) > 127 if edges_png.exists() else None
-    return variant_metrics(methods, render, edges, int((layered_report.get("seam") or {}).get("width_px") or 10),
-                           layered_report.get("margins") or {}, deg, h, w)
+    alphas: dict = {}
+    res = variant_metrics(methods, render, edges, int((layered_report.get("seam") or {}).get("width_px") or 10),
+                          layered_report.get("margins") or {}, deg, h, w, alphas_out=alphas)
+    loc = hole_location(alphas, layered_report.get("margins") or {}, deg, h, w)
+    for k in loc:  # white: holes the full seam closed; red: holes the final scene still has and A+B does not
+        if "B_only" in alphas and "A_B" in alphas:
+            img = np.zeros((h, w, 3), np.uint8)
+            img[(alphas["B_only"][k] < 0.5) & ~(alphas["A_B"][k] < 0.5)] = 255
+            if "final" in alphas:
+                img[(alphas["final"][k] < 0.5) & ~(alphas["A_B"][k] < 0.5)] = (0, 0, 255)
+            cv2.imwrite(str(out_dir / f"holes_closed_by_seam_yaw{k}.png"), img)
+    return dict(res, _hole_location=loc)
 
 
 @dataclass
@@ -320,9 +333,12 @@ def run_unified_pipeline(
             methods_vid[label] = g_final
             order.append(label)
         w2c_fn = None
-        if variants:  # one video: SHARP and the three variants
-            labels = {"no_seam": "no seam (outpaint only)", "A_only": "A: generated seam", "A_B": "A+B: streaks removed"}
-            methods_vid = {"SHARP": g0, **{labels.get(k, k): g for k, g in variants.items()}}
+        if variants:  # v7: one video, SHARP and the final scene only (v6 showed all three variants)
+            if "final" in variants:
+                methods_vid = {"SHARP": g0, "final: outpaint + streaks removed + seam in holes": variants["final"]}
+            else:
+                labels = {"no_seam": "no seam (outpaint only)", "A_only": "A: generated seam", "A_B": "A+B: streaks removed"}
+                methods_vid = {"SHARP": g0, **{labels.get(k, k): g for k, g in variants.items()}}
             order = list(methods_vid)
         if layered_report is not None:
             # diagnostic panel: only the generated points (tag 3), and the same gravity-axis path

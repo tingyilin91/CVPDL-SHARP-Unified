@@ -67,14 +67,50 @@ def band_metrics(rgb_u8: np.ndarray, alpha: np.ndarray, region: np.ndarray, thre
     return dict(low_alpha=int((np.asarray(alpha)[r] < thresh).sum()), hf=round(float(lap[r].mean()), 2))
 
 
-def variant_metrics(methods: dict, render, edges: np.ndarray | None, width_px: int, margins: dict, deg: float, height: int, width: int) -> dict:
+def border_width(margins: dict) -> int:
+    """Frame-border strip used by the metrics: widest outpaint margin + 8 px, at most 120."""
+    return min(max([int(v) for v in (margins or {}).values()] + [0]) + 8, 120)
+
+
+def hole_location(alphas: dict, margins: dict, deg: float, height: int, width: int, thresh: float = 0.5) -> dict:
+    """Where the seam's border holes are (v7). alphas[variant][yaw key] -> alpha map.
+
+    closed_by_seam: holes of B_only (streaks removed, no seam) that A_B (with the full seam) covers,
+    split by frame side; opened_by_streak_removal: holes of B_only that no_seam (all SHARP kept) did not
+    have; final_vs_A_B: holes the final scene has and A_B does not.
+    """
+    b = border_width(margins)
+    side = np.full((height, width), "interior", dtype=object)
+    side[:b, :] = "top"
+    side[-b:, :] = "bottom"
+    side[:, :b] = "left"
+    side[:, -b:] = "right"
+    out = {}
+    for yaw in (-deg, deg):
+        k = f"{yaw:+.0f}"
+        h = {n: np.asarray(a[k]) < thresh for n, a in alphas.items() if k in a}
+        row = {}
+        if "B_only" in h and "A_B" in h:
+            c = h["B_only"] & ~h["A_B"]
+            row["closed_by_seam"] = int(c.sum())
+            row["closed_by_seam_side"] = {s: int((c & (side == s)).sum()) for s in ("left", "right", "top", "bottom", "interior")}
+        if "B_only" in h and "no_seam" in h:
+            row["opened_by_streak_removal"] = int((h["B_only"] & ~h["no_seam"]).sum())
+        if "final" in h and "A_B" in h:
+            row["final_vs_A_B"] = int((h["final"] & ~h["A_B"]).sum())
+        out[k] = row
+    return out
+
+
+def variant_metrics(methods: dict, render, edges: np.ndarray | None, width_px: int, margins: dict, deg: float, height: int, width: int,
+                    alphas_out: dict | None = None) -> dict:
     """Per variant (the first is the reference, SHARP): low alpha at +-deg, 0-deg change against the
     reference, and band_metrics near the depth edges (edges dilated by 2 x band width, frame strip
     excluded) and in the frame-border strip (widest outpaint margin + 8 px, at most 120). render(g, yaw) -> (rgb_u8, alpha)."""
     from .geometry import dilate
 
     edge_region = dilate(edges, 2 * max(int(width_px), 1)) if edges is not None and edges.any() else np.zeros((height, width), bool)
-    b = min(max([int(v) for v in margins.values()] + [0]) + 8, 120)
+    b = border_width(margins)
     border = np.zeros((height, width), bool)
     border[:, :b] = True
     border[:, -b:] = True
@@ -90,6 +126,8 @@ def variant_metrics(methods: dict, render, edges: np.ndarray | None, width_px: i
             k = f"{yaw:+.0f}"
             rgb, a = render(g, yaw)
             row["low_alpha"][k] = int((np.asarray(a) < 0.5).sum())
+            if alphas_out is not None:
+                alphas_out.setdefault(name, {})[k] = np.asarray(a)
             row["edge"][k] = band_metrics(rgb, a, edge_region & ~border)
             row["border"][k] = band_metrics(rgb, a, border)
         res[name] = row
