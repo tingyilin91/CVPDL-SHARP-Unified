@@ -22,7 +22,7 @@ def parse_scenes(spec: str) -> list[str]:
     for part in (p.strip() for p in spec.split(",")):
         if not part:
             continue
-        if part.startswith("scene_"):
+        if part.startswith("scene_") or part.startswith("first:") or "/" in part:
             names = [part]
         elif "-" in part:
             a, b = (int(x) for x in part.split("-", 1))
@@ -33,6 +33,46 @@ def parse_scenes(spec: str) -> list[str]:
             names = [f"scene_{int(part):03d}"]
         out += [n for n in names if n not in out]
     return out
+
+
+def short_name(scene: str) -> str:
+    return scene.rsplit("/", 1)[-1]
+
+
+def resolve_scenes(z, requested: list[str], category: str = "cup") -> dict:
+    """Map requested names to the zip's full scene names the way eval_wildrgbd_unified.py does:
+    the cup val list, hand scenes removed, matched by equality or endswith ('scene_016' ->
+    'scenes/scene_016'). 'first:N' takes the head of that list (what --scenes N picks).
+    A requested scene that is not there is reported as missing, not raised."""
+    nvs = json.loads(z.read(f"{category}/nvs_list.json"))
+    types = json.loads(z.read(f"{category}/types.json"))
+    hand = set(types.get("hand", []))
+    val = list(nvs["val"])
+    all_val = [s for s in val if s not in hand]
+    resolved: list[str] = []
+    missing: dict[str, str] = {}
+    for w in requested:
+        if w.startswith("first:"):
+            hits = all_val[: int(w.split(":", 1)[1])]
+        else:
+            hits = [s for s in all_val if s == w or s.endswith(w)]
+            if not hits:
+                in_hand = any(s == w or s.endswith(w) for s in hand)
+                missing[w] = "hand scene (excluded like the unified eval)" if in_hand else f"not in the {category} val list"
+        resolved += [s for s in hits if s not in resolved]
+    return dict(requested=list(requested), resolved=resolved, missing=missing,
+                val_index={s: all_val.index(s) for s in resolved}, first_n=all_val[:10], n_val=len(all_val))
+
+
+def scene_list_report(res: dict) -> str:
+    lines = [f"scenes resolved ({len(res['resolved'])} of {res['n_val']} val scenes): "
+             + ", ".join(f"{s} (val #{res['val_index'][s]})" for s in res["resolved"])]
+    same = sorted(res["resolved"]) == sorted(res["first_n"])
+    lines.append(f"same as --scenes 10 (first 10 val scenes): {'yes' if same else 'no'}"
+                 + ("" if same else "; first 10 val: " + ", ".join(short_name(s) for s in res["first_n"])))
+    if res["missing"]:
+        lines.append("missing: " + "; ".join(f"{k}: {v}" for k, v in res["missing"].items()))
+    return "\n".join(lines)
 
 
 def evaluate_targets(targets: list[dict], methods: list[str], render: Callable, scorers: dict[str, Callable]) -> list[dict]:
@@ -67,6 +107,8 @@ def run_scenes(scenes: list[str], results_path: Path, process: Callable[[str], d
     results = json.loads(results_path.read_text(encoding="utf-8")) if results_path.exists() else {}
     err_path = results_path.parent / "errors.json"
     errors = json.loads(err_path.read_text(encoding="utf-8")) if err_path.exists() else {}
+    errors = {k: v for k, v in errors.items() if k in scenes}  # e.g. old bare-name failures from before the name fix
+    _write(err_path, errors)
     for scene in scenes:
         if scene in results:
             log(f"skip {scene} (done)")
@@ -104,7 +146,7 @@ def summary_table(results: dict, methods: list[str], angles: list[float], labels
         for a in angles:
             r = next((by[k] for k in by if float(k) == float(a)), None)
             if r is None:
-                missing.append(f"{scene} {a:g}")
+                missing.append(f"{short_name(scene)} {a:g}")
                 continue
             for m in methods:
                 sc = r.get(scope, {}).get(m)
@@ -112,7 +154,7 @@ def summary_table(results: dict, methods: list[str], angles: list[float], labels
                     continue
                 per[a][m].append(sc)
                 vals = "  ".join(f"{_fmt(sc.get(k), nd):>6}" for k, _, nd in METRICS)
-                lines.append(f"{scene:<10} {a:>3g} {r['angle']:>6.1f}  {lab[m]:<{w}}  {vals}")
+                lines.append(f"{short_name(scene):<10} {a:>3g} {r['angle']:>6.1f}  {lab[m]:<{w}}  {vals}")
     lines.append("")
     lines.append(f"{'':<10} {'tgt':>3}  {'method':<{w}}  {'n':>4}  " + "  ".join(f"{name + ' mean±std':>15}" for _, name, _ in METRICS))
     for a in angles:

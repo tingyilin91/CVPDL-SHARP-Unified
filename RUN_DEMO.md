@@ -174,6 +174,7 @@ python eval_wildrgbd_unified.py --scenes 10 --methods sharp,demo --preset demo-8
 scripts\run_eval_wild.cmd
 ```
 - 場景 `scene_016`–`scene_025`、目標角度 5/12/30°（檔頭 `SCENES`、`ANGLES` 可改）；每個目標角度選最接近的 GT 影格，表上印實際角度。
+- 場景名會對照 cup 的 val 清單（排除 hand 場景，結尾比對，跟 `eval_wildrgbd_unified.py` 一樣）換成 zip 裡的全名（例如 `scenes/scene_016`），開頭會印出對應全名、在 val 清單的位置，以及是否等於 `--scenes 10` 取的前 10 個；不在清單裡的場景列為 missing，不算錯誤。`SCENES=first:10` 可直接取前 10 個 val 場景。
 - 資料：`DATA=data\wildrgbd`（同 `eval_wildrgbd_unified.py` 的預設）；缺的影格用 range request 從 Hugging Face 抓，不下載整包。
 - 指標：全畫面 LPIPS、DISTS（主）、PSNR（次）與 coverage；`results.json` 另存物件遮罩範圍的分數。repo 沒有「GT 有效區域」遮罩，所以沒有那一欄。
 - 一次跑一個場景；每個場景的 SHARP 與 final `.ply` 都存起來，`results.json` 每跑完一個場景就存。當掉後再跑同一個指令會跳過完成的場景；某場景出錯會記在 `errors.json`、繼續下一個，下次重跑。

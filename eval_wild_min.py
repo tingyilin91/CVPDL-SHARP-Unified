@@ -30,7 +30,7 @@ from sharp.utils.gaussians import apply_transform, load_ply, save_ply
 from cvpdl_utils import squeeze_gs
 from demo_steps.camera_path import video_w2c
 from demo_steps.cli import apply_preset, build_configs, demo_options, pop_demo_kwargs
-from eval_wild_utils import compose_still, evaluate_targets, parse_scenes, run_scenes, summary_table
+from eval_wild_utils import compose_still, evaluate_targets, parse_scenes, resolve_scenes, run_scenes, scene_list_report, summary_table
 from eval_wildrgbd_cvpdl import PARTS, load_wildrgbd_scene, object_front_mask, render_target_view, score_full_frame, score_object_mask
 from remote_zip import RemoteSplitZip
 from run_multiview_pipeline import _estimate_scene_pivot, _load_sharp_predictor
@@ -46,7 +46,7 @@ LABELS = {"sharp": "SHARP", "demo": "final"}
 @click.option("-o", "--output-dir", type=click.Path(file_okay=False, path_type=Path), required=True)
 @click.option("--data-dir", type=click.Path(file_okay=False, path_type=Path), default=Path("data/wildrgbd"), show_default=True,
               help="WildRGB-D cache (frames are fetched from Hugging Face by range request when missing)")
-@click.option("--scene-list", type=str, default="16-25", show_default=True, help="e.g. 16-25 or scene_019,scene_025")
+@click.option("--scene-list", type=str, default="16-25", show_default=True, help="e.g. 16-25, scene_019,scene_025, or first:10 (the first 10 val scenes, like --scenes 10)")
 @click.option("--target-angles", type=str, default="5,12,30", show_default=True)
 @click.option("--still-yaw", type=float, default=12.0, show_default=True)
 @click.option("--summary-only", is_flag=True, help="only rebuild eval_summary.txt from results.json")
@@ -73,6 +73,13 @@ def main(ctx, sharp_ckpt, output_dir, data_dir, scene_list, target_angles, still
     layered_cfg, model_cfg = build_configs(demo_kw)
 
     z = RemoteSplitZip(PARTS, data_dir)
+    sel = resolve_scenes(z, scenes)  # zip names carry a prefix (scenes/scene_016); unified-eval matching
+    (output_dir / "scene_list.json").write_text(json.dumps(sel, indent=2), encoding="utf-8")
+    LOGGER.info(scene_list_report(sel))
+    print(scene_list_report(sel))
+    if not sel["resolved"]:
+        _write_summary({}, angles, output_dir)
+        raise SystemExit("none of the requested scenes is in the WildRGB-D cup val list")
     sharp_net, sharp_predictor = _load_sharp_predictor(sharp_ckpt, device, use_fp16=True)
 
     def process(scene: str) -> dict:
@@ -154,12 +161,15 @@ def main(ctx, sharp_ckpt, output_dir, data_dir, scene_list, target_angles, still
         torch.cuda.empty_cache()
         return dict(scale=scale, targets=recs, seconds=round(time.time() - t0, 1))
 
-    results = run_scenes(scenes, results_path, process, log=LOGGER.info)
+    results = run_scenes(sel["resolved"], results_path, process, log=LOGGER.info)
     _write_summary(results, angles, output_dir)
 
 
 def _write_summary(results: dict, angles: list[float], output_dir: Path) -> None:
     text = summary_table(results, METHODS, angles, labels=LABELS)
+    sl = output_dir / "scene_list.json"
+    if sl.exists():
+        text = scene_list_report(json.loads(sl.read_text(encoding="utf-8"))) + "\n\n" + text
     err = output_dir / "errors.json"
     errors = json.loads(err.read_text(encoding="utf-8")) if err.exists() else {}
     if errors:
