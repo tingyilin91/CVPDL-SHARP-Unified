@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import time
+import logging
 from dataclasses import asdict, dataclass, field
 from typing import Callable
 
@@ -14,12 +15,12 @@ import numpy as np
 from . import TAG_FAR_FIELD, TAG_G0, TAG_GENERATED
 from .camera_path import gravity_or_default, orbit_poses, orbit_w2c
 from .canvas_inpaint import CanvasCompleter, make_outpaint_canvas
-from .geometry import dilate, front_surface_ids, intrinsics, mask_boundary_points, project, zbuffer_depth
+from .geometry import dilate, front_surface_ids, intrinsics, local_min_max, mask_boundary_points, project, zbuffer_depth
 from .layer_lift import extrapolate_canvas_depth, fill_back_depth, lift_pixels
 from .reveal import back_layer_reveal, depth_edge_band, footprint_radius_px, outpaint_margins
 from .rubber_sheet import cut_rubber_sheet, orbit_baseline
 from .scene_parse import SceneLayout
-from .seam_fill import box_mean, seam_band
+from .seam_fill import band_warning, box_mean, front_alpha, grow_fill, seam_band
 from .shape_depth import (
     choose_normal,
     disc_normal_candidates,
@@ -30,6 +31,8 @@ from .shape_depth import (
     push_to_far,
     snap_to_plane_along_rays,
 )
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -73,6 +76,12 @@ class LayeredConfig:
     seam_max_px: int = 20
     seam_smooth_px: int = 7
     seam_depth_bias: float = 0.02  # seam points sit slightly behind the background they continue
+    seam_jump_radius: int = 1  # edges: relative depth jump inside a (2r+1)^2 window ...
+    seam_jump_ratio: float = 1.1  # ... larger than this ratio
+    seam_curv_ratio: float = 0.04  # ... where inverse depth bends (planes and slopes never qualify)
+    seam_max_frac: float = 0.15  # warn when the band covers more of the image than this
+    seam_min_alpha: float = 0.998  # seam points only where SHARP is this opaque at 0 deg (no show-through)
+    seam_alpha_radius: int = 3  # ... over this neighbourhood (a 1.5x splat spills ~3 px)
     outpaint_depth_bias: float = 0.0
     outpaint_smooth_px: int = 0  # box-smooth the outpaint depth (inverse depth) so the margin does not crack
 
@@ -245,7 +254,7 @@ def run_layered_core(
     W, H, K = scene.width, scene.height, scene.K
     tags = np.zeros(len(scene.means), dtype=np.int64) if tags is None else np.asarray(tags, dtype=np.int64).copy()
     g = gravity_or_default(gravity)
-    rep: dict = dict(config=asdict(cfg), gravity=g.tolist(), pivot=np.asarray(pivot).tolist())
+    rep: dict = dict(config=asdict(cfg), gravity=g.tolist(), pivot=np.asarray(pivot).tolist(), warnings=[])
     images: dict = {}
 
     # Step 3: shape-based depth fix + far-field layer
@@ -302,10 +311,29 @@ def run_layered_core(
     seam = np.zeros((H, W), dtype=bool)
     if cfg.seam_fill:
         seam, seam_bg, seam_w = seam_band(
-            depth_full, scene.f_px, orbit_baseline(np.asarray(pivot), cfg.orbit_deg), cfg.min_shift_px, cfg.rubber_window,
-            cfg.seam_min_px, cfg.seam_max_px, cfg.seam_smooth_px, cfg.seam_depth_bias,
+            depth_full, scene.f_px, orbit_baseline(np.asarray(pivot), cfg.orbit_deg), min_shift_px=cfg.min_shift_px,
+            jump_radius=cfg.seam_jump_radius, min_px=cfg.seam_min_px, max_px=cfg.seam_max_px, smooth_px=cfg.seam_smooth_px,
+            depth_bias=cfg.seam_depth_bias, jump_ratio=cfg.seam_jump_ratio, curv_ratio=cfg.seam_curv_ratio,
         )
-        rep["seam"] = dict(width_px=seam_w, band_px=int(seam.sum()))
+        rep["seam"] = dict(width_px=seam_w, band_px=int(seam.sum()), band_frac=round(float(seam.mean()), 4))
+        warn = band_warning(seam, cfg.seam_max_frac)
+        if warn:
+            rep["warnings"].append(warn)
+            LOGGER.warning(warn)
+        images["seam_band_raw"] = seam.copy()
+        est = dict(leak_px=0, max_leak_u8=0.0)
+        if seam.any():
+            # keep seam points only where SHARP's own splats in front of them are opaque at 0 deg
+            r = cfg.seam_alpha_radius
+            around = dilate(seam, r)
+            lim = grow_fill(seam_bg, seam, around, steps=r + 1)
+            alpha = front_alpha(scene.means, scene.opacities, K, W, H, lim)
+            a_min, _ = local_min_max(np.where(around & np.isfinite(lim), alpha, np.inf), r)
+            seam &= a_min >= cfg.seam_min_alpha
+            leak = np.where(seam, (1.0 - np.clip(a_min, 0.0, 1.0)) * 0.95 * 255.0, 0.0)  # lift opacity 0.95
+            est = dict(leak_px=int((leak >= 0.5).sum()), max_leak_u8=round(float(leak.max()), 2))
+            seam_bg = np.where(seam, seam_bg, np.nan)
+        rep["seam"].update(kept_px=int(seam.sum()), zero_view_est=est)
         images["seam_band"] = seam
     rep.update(revealed_px=int(revealed.sum()), object_px=int(obj.sum()), margins=margins)
     images.update(object_mask=obj, revealed_mask=revealed)
@@ -361,6 +389,11 @@ def run_layered_core(
         tag_a = np.where((far_depth is not None) & (ga["means"][:, 2] >= 0.9 * (far_depth or np.inf)), TAG_FAR_FIELD, TAG_GENERATED)
         tags = _append(scene, tags, ga, tag_a)
         rep["layer_A"] = dict(info_a, n_lifted=int(keep.sum()), canvas_hw=list(canvas.shape[:2]))
+        # 0-deg estimate for the margin: its splats can spill ~2 px into the frame where SHARP is soft there
+        a0 = front_alpha(scene.means[:n_before], scene.opacities[:n_before], K, W, H, np.full((H, W), np.inf))
+        ring = np.ones((H, W), bool)
+        ring[2:-2, 2:-2] = False
+        rep["layer_A"]["border_soft_px"] = int((ring & (a0 < cfg.seam_min_alpha)).sum())
     rep["n_added"] = int(len(scene.means) - n_before)
     if cfg.diag_holes:
         r_all = footprint_radius_px(scene.means, scene.scales, scene.f_px)

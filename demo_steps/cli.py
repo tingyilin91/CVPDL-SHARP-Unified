@@ -39,6 +39,9 @@ _OPTS = [
                  help="最小改動：深度斷層近側補一條 10-20 px 窄帶（LaMa 上色、背景深度）"),
     click.option("--gen-scale-mult", type=float, default=0.6, show_default=True, help="生成點大小 = 倍數 x 像素範圍"),
     click.option("--outpaint-smooth-px", type=int, default=0, show_default=True, help="畫框外深度平滑半徑（px）"),
+    click.option("--seam-jump-ratio", type=float, default=1.1, show_default=True, help="細帶：3x3 視窗內深度比超過此值才算斷層（斜面不算）"),
+    click.option("--seam-min-alpha", type=float, default=0.998, show_default=True, help="細帶：只在 SHARP 0° 累積不透明度 ≥ 此值處補點（0° 不透出）"),
+    click.option("--seam-max-frac", type=float, default=0.15, show_default=True, help="細帶占畫面比例超過此值時在 report 警告"),
     click.option("--outpaint-depth-bias", type=float, default=0.0, show_default=True, help="畫框外生成點往後推的比例"),
     click.option("--edge-band/--no-edge-band", default=True, show_default=True, help="第 6 步：非物件的深度斷層後方也補（不只物件遮罩）"),
     click.option("--dedup-generated/--no-dedup-generated", default=False, show_default=True,
@@ -58,7 +61,7 @@ _OPTS = [
 
 DEMO_KEYS = [
     "bg_mode", "preset", "parse_mode", "vlm_model", "vlm_quant", "vlm_thinking", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
-    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "seam_fill", "gen_scale_mult", "outpaint_smooth_px", "outpaint_depth_bias", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
+    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "seam_fill", "seam_jump_ratio", "seam_min_alpha", "seam_max_frac", "gen_scale_mult", "outpaint_smooth_px", "outpaint_depth_bias", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
     "flux_guidance", "prefill", "gen_color_fix", "depth_prior",
 ]
 
@@ -87,6 +90,9 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
         remove_with=d.get("remove_with", "flux"),
         lift_whole_mask=d.get("lift_whole_mask", True),
         seam_fill=d.get("seam_fill", False),
+        seam_jump_ratio=d.get("seam_jump_ratio", 1.1),
+        seam_min_alpha=d.get("seam_min_alpha", 0.998),
+        seam_max_frac=d.get("seam_max_frac", 0.15),
         gen_scale_mult=d.get("gen_scale_mult", 0.6),
         outpaint_smooth_px=d.get("outpaint_smooth_px", 0),
         outpaint_depth_bias=d.get("outpaint_depth_bias", 0.0),

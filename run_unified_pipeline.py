@@ -55,7 +55,7 @@ def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: d
 
     from cvpdl_utils import build_intrinsics
     from demo_steps.camera_path import video_w2c
-    from demo_steps.coverage import coverage_report, zero_view_diff
+    from demo_steps.coverage import coverage_report, zero_view_diff, zero_view_regions
 
     device = pivot.device
     (w, h) = meta.resolution_px
@@ -84,6 +84,9 @@ def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: d
     if len(names) >= 2:
         # 0° check: the source view should not change when SHARP's own Gaussians are untouched
         d = zero_view_diff(zero_view[names[0]], zero_view[names[1]])
+        seam_png = out_dir / "seam_band.png"
+        seam_mask = cv2.imread(str(seam_png), cv2.IMREAD_GRAYSCALE) > 127 if seam_png.exists() else None
+        d.update(zero_view_regions(zero_view[names[0]], zero_view[names[1]], seam_mask))
         result["zero_view_diff"] = dict(d, compared=f"{names[0]} vs {names[1]}")
         diff = np.abs(zero_view[names[0]].astype(np.int16) - zero_view[names[1]].astype(np.int16)).max(axis=-1)
         cv2.imwrite(str(out_dir / "zero_view_diff.png"), np.clip(diff * 10, 0, 255).astype(np.uint8))

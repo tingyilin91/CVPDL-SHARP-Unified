@@ -22,7 +22,7 @@ BOX = (200, 100, 340, 300)
 DOWN = np.array([0.0, 1.0, 0.0])
 
 
-def _scene(z_front=1.0, z_wall=1.12):
+def _scene(z_front=1.0, z_wall=1.12, opacity=0.999, edge_ring=0, edge_opacity=0.5):
     K = intrinsics(F, W, H)
     uv = pixel_grid(H, W)
     u, v = uv[:, 0], uv[:, 1]
@@ -32,7 +32,11 @@ def _scene(z_front=1.0, z_wall=1.12):
     n = len(xyz)
     rng = np.random.default_rng(0)
     sc = SceneArrays(xyz, np.full((n, 3), 0.6 * z[:, None] / F), np.tile([1.0, 0, 0, 0], (n, 1)),
-                     rng.uniform(0, 1, (n, 3)), np.full(n, 0.9), F, W, H)
+                     rng.uniform(0, 1, (n, 3)), np.full(n, opacity), F, W, H)
+    if edge_ring:  # semi-transparent splats along the object's outline, as SHARP has at soft edges
+        r = edge_ring
+        inner = (u >= BOX[0] + r) & (u < BOX[2] - r) & (v >= BOX[1] + r) & (v < BOX[3] - r)
+        sc.opacities[front & ~inner] = edge_opacity
     layout = SceneLayout(items=[SceneItem("cup", "object", "cylinder", True, BOX), SceneItem("wall", "surface", "plane", True, (0, 0, W, H))],
                          edges={"left": "wall", "right": "wall", "top": "wall", "bottom": "table"}, background="a wall")
     return sc, layout, [front.reshape(H, W), (~front).reshape(H, W)], K
@@ -56,14 +60,14 @@ MIN = dict(shape_depth=False, far_field=False, cut_rubber_sheet=False, back_laye
            seam_fill=True, gen_scale_mult=1.5, outpaint_smooth_px=7, outpaint_depth_bias=0.02)
 
 
-def _run(**kw):
+def _run(cfg=None, **kw):
     sc, layout, masks, K = _scene(**kw)
     orig = SceneArrays(*(np.copy(getattr(sc, f)) for f in ("means", "scales", "quats", "colors", "opacities")), F, W, H)
     flux, lama = _Rec((90, 90, 90)), _Rec((10, 200, 10))
     res = run_layered_core(
         sc, np.full((H, W, 3), 90, np.uint8), layout, masks,
         CanvasCompleter(backend=flux, seeds=(0,), prefill=None, color_fix=False), np.array([0.0, 0.0, 1.0]), None,
-        LayeredConfig(**MIN), dedup_fn=grid_dedup,
+        LayeredConfig(**dict(MIN, **(cfg or {}))), dedup_fn=grid_dedup,
         remover=CanvasCompleter(backend=lama, seeds=(0,), prefill=None, color_fix=False),
     )
     return res, orig, K, flux, lama
@@ -127,3 +131,49 @@ def test_zero_view_diff():
     b[1, 2] = (30, 0, 0)
     rep = zero_view_diff(a, b)
     assert rep["max_abs"] == 30 and rep["changed_px"] == 1 and abs(rep["mean_abs"] - 30 / 60) < 1e-9
+
+
+def test_seam_skips_semi_transparent_sharp_splats():
+    """Laptop: 19995 px changed at 0 deg where seam points showed through soft SHARP edges."""
+    res, *_ = _run(edge_ring=2)
+    band = res.images["seam_band"]
+    u0, v0, u1, v1 = BOX
+    soft = np.zeros((H, W), bool)
+    soft[v0 : v1, u0 : u1] = True
+    soft[v0 + 2 : v1 - 2, u0 + 2 : u1 - 2] = False
+    near_soft = np.zeros((H, W), bool)
+    near_soft[max(v0 - 3, 0) : v1 + 3, max(u0 - 3, 0) : u1 + 3] = True
+    near_soft[v0 + 5 : v1 - 5, u0 + 5 : u1 - 5] = False
+    assert band.any() and not (band & near_soft).any()
+    seam = res.report["seam"]
+    assert seam["kept_px"] == int(band.sum()) < seam["band_px"]
+    assert seam["zero_view_est"]["leak_px"] == 0
+
+
+def test_zero_view_leak_is_estimated_when_not_filtered():
+    res, *_ = _run(cfg=dict(seam_min_alpha=0.0), opacity=0.9)
+    est = res.report["seam"]["zero_view_est"]
+    assert est["leak_px"] == res.report["seam"]["kept_px"] > 0
+    assert 20 < est["max_leak_u8"] < 30  # (1 - 0.9) * 0.95 * 255
+
+
+def test_oversized_band_is_flagged():
+    res, *_ = _run(cfg=dict(seam_max_frac=0.001))
+    assert any("seam" in w for w in res.report["warnings"])
+
+
+def test_soft_edges_still_nearly_crack_free():
+    res, orig, K, *_ = _run(edge_ring=2)
+    holes = []
+    for g in (res.scene, orig):
+        r = footprint_radius_px(g.means, g.scales, F)
+        d = zbuffer_depth(g.means, K, W, H, w2c=orbit_w2c(np.array([0.0, 0.0, 1.0]), DOWN, 12.0), radius_px=r)
+        holes.append(int((~np.isfinite(d)).sum()))
+    assert holes[0] < 0.005 * holes[1]  # a few px next to the soft outline, vs ~20k for SHARP alone
+
+
+def test_border_softness_is_reported():
+    res, *_ = _run(opacity=0.9)
+    assert res.report["layer_A"]["border_soft_px"] > 0
+    res, *_ = _run()
+    assert res.report["layer_A"]["border_soft_px"] == 0

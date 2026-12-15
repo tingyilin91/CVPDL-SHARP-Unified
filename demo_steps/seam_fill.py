@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .geometry import dilate, local_min_max, shift_bool
+from .geometry import dilate, local_min_max, project, shift_bool
 from .rubber_sheet import parallax_px
 
 
@@ -56,38 +56,98 @@ def grow_fill(values: np.ndarray, known: np.ndarray, target: np.ndarray, steps: 
     return np.where(k, v, np.nan)
 
 
+def depth_jumps(
+    depth: np.ndarray,
+    f_px: float,
+    baseline: float,
+    min_shift_px: float = 1.0,
+    radius: int = 1,
+    jump_ratio: float = 1.1,
+    curv_ratio: float = 0.04,
+) -> np.ndarray:
+    """Real depth discontinuities only.
+
+    A pixel is an edge when the (2r+1)^2 window spans a relative depth jump > jump_ratio, the jump
+    moves by > min_shift_px along the path, and inverse depth bends there. Planes (also steep ones,
+    like a table seen at a grazing angle) have inverse depth affine in the image, so their second
+    difference is ~0 and they are never edges.
+    """
+    finite = np.isfinite(depth) & (depth > 0)
+    lo, hi = local_min_max(np.where(finite, depth, np.inf), radius)
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        jump = np.isfinite(lo) & np.isfinite(hi) & (hi > lo * jump_ratio) & (parallax_px(lo, hi, f_px, baseline) > min_shift_px)
+        inv = np.where(finite, 1.0 / np.where(finite, depth, 1.0), np.nan)
+    d2 = np.zeros_like(inv)
+    d2x = np.abs(inv[:, 2:] - 2 * inv[:, 1:-1] + inv[:, :-2])
+    d2y = np.abs(inv[2:] - 2 * inv[1:-1] + inv[:-2])
+    d2[:, 1:-1] = np.fmax(d2[:, 1:-1], np.nan_to_num(d2x, nan=0.0))
+    d2[1:-1] = np.fmax(d2[1:-1], np.nan_to_num(d2y, nan=0.0))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        curv = np.where(finite, d2 / np.where(finite, inv, 1.0), 0.0)
+    _, curv_near = local_min_max(curv, radius)
+    return jump & (curv_near > curv_ratio)
+
+
+def band_warning(band: np.ndarray, max_frac: float) -> str | None:
+    """Message when the seam band covers more of the image than a thin band should."""
+    frac = float(band.mean()) if band.size else 0.0
+    if frac <= max_frac:
+        return None
+    return f"seam band covers {frac:.0%} of the image (limit {max_frac:.0%}): depth edges are probably misdetected"
+
+
+def front_alpha(
+    means: np.ndarray, opacities: np.ndarray, K: np.ndarray, width: int, height: int, depth_limit: np.ndarray
+) -> np.ndarray:
+    """Accumulated 0-deg opacity of the points in front of depth_limit, per pixel (centre splat only).
+
+    Ignoring the splat footprint underestimates alpha, so a threshold on it errs towards skipping.
+    """
+    uv, z = project(means, K)
+    u = np.round(uv[:, 0]).astype(np.int64)
+    v = np.round(uv[:, 1]).astype(np.int64)
+    ok = (z > 1e-6) & (u >= 0) & (u < width) & (v >= 0) & (v < height)
+    u, v, z = u[ok], v[ok], z[ok]
+    o = np.clip(np.asarray(opacities, dtype=np.float64)[ok], 0.0, 1.0 - 1e-12)
+    lim = depth_limit[v, u]
+    front = ~np.isnan(lim) & (z < lim)  # inf = no limit, nan = not asked
+    log_t = np.zeros(height * width)
+    np.add.at(log_t, v[front] * width + u[front], np.log1p(-o[front]))
+    return 1.0 - np.exp(log_t).reshape(height, width)
+
+
 def seam_band(
     depth: np.ndarray,
     f_px: float,
     baseline: float,
     min_shift_px: float = 1.0,
-    window: int = 3,
+    jump_radius: int = 1,
     min_px: int = 10,
     max_px: int = 20,
     smooth_px: int = 7,
     depth_bias: float = 0.02,
-    rel_margin: float = 0.05,
+    jump_ratio: float = 1.1,
+    curv_ratio: float = 0.04,
 ) -> tuple[np.ndarray, np.ndarray, int]:
-    """Returns (band, background_depth (nan outside band), width_px)."""
+    """Returns (band, background_depth (nan outside band), width_px).
+
+    The band is the near side of real depth jumps, at most width_px away from them.
+    Which side is near is decided per edge: depth below the geometric mean of the two sides.
+    """
     shape = depth.shape
-    lo, hi = local_min_max(depth, window)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        disc = np.isfinite(lo) & np.isfinite(hi) & (parallax_px(lo, hi, f_px, baseline) > min_shift_px)
+    disc = depth_jumps(depth, f_px, baseline, min_shift_px, jump_radius, jump_ratio, curv_ratio)
     if not disc.any():
         return np.zeros(shape, bool), np.full(shape, np.nan), 0
+    lo, hi = local_min_max(depth, jump_radius)
     with np.errstate(invalid="ignore", divide="ignore"):
         shift = float(np.nanmax(parallax_px(lo[disc], hi[disc], f_px, baseline)))
     width = int(np.clip(np.ceil(shift) + 2, min_px, max_px))
-    close, far = local_min_max(depth, width)
-    finite = np.isfinite(depth)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        near = finite & np.isfinite(far) & (depth < far * (1.0 - rel_margin)) & (parallax_px(depth, far, f_px, baseline) > min_shift_px)
     zone = dilate(disc, width)
-    band = near & zone
-    # background side of the same edges: clearly farther than the nearest thing within reach
-    # (pixels deep inside the foreground are neither near-side band nor background)
     with np.errstate(invalid="ignore"):
-        ref = zone & finite & ~near & (depth > close * (1.0 + rel_margin))
+        mid = grow_fill(np.sqrt(lo * hi), disc, zone, steps=width + 1)  # each edge's own split depth
+        finite = np.isfinite(depth) & np.isfinite(mid)
+        band = zone & finite & (depth < mid)
+        ref = zone & finite & (depth >= mid)
     bg = grow_fill(depth, ref, band, steps=2 * width + 2)
     bg = box_mean(bg, band & np.isfinite(bg), smooth_px) if smooth_px > 0 else bg
     band &= np.isfinite(bg)
