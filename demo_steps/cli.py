@@ -41,7 +41,11 @@ _OPTS = [
     click.option("--outpaint-smooth-px", type=int, default=0, show_default=True, help="畫框外深度平滑半徑（px）"),
     click.option("--seam-jump-ratio", type=float, default=1.1, show_default=True, help="細帶：3x3 視窗內深度比超過此值才算斷層（斜面不算）"),
     click.option("--seam-min-alpha", type=float, default=0.998, show_default=True, help="細帶：只在 SHARP 0° 累積不透明度 ≥ 此值處補點（0° 不透出）"),
-    click.option("--seam-max-frac", type=float, default=0.15, show_default=True, help="細帶占畫面比例超過此值時在 report 警告"),
+    click.option("--seam-max-frac", type=float, default=0.30, show_default=True, help="細帶占畫面比例超過此值時在 report 警告"),
+    click.option("--seam-color", type=click.Choice(["background", "remover"]), default="background", show_default=True,
+                 help="細帶顏色：background＝從背景側擴散（不用模型）；remover＝LaMa/FLUX 補細帶"),
+    click.option("--outpaint-edge-guard/--no-outpaint-edge-guard", default=False, show_default=True,
+                 help="畫框外的點在 SHARP 邊緣半透明處縮小或略過，0° 不透出"),
     click.option("--outpaint-depth-bias", type=float, default=0.0, show_default=True, help="畫框外生成點往後推的比例"),
     click.option("--edge-band/--no-edge-band", default=True, show_default=True, help="第 6 步：非物件的深度斷層後方也補（不只物件遮罩）"),
     click.option("--dedup-generated/--no-dedup-generated", default=False, show_default=True,
@@ -61,7 +65,7 @@ _OPTS = [
 
 DEMO_KEYS = [
     "bg_mode", "preset", "parse_mode", "vlm_model", "vlm_quant", "vlm_thinking", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
-    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "seam_fill", "seam_jump_ratio", "seam_min_alpha", "seam_max_frac", "gen_scale_mult", "outpaint_smooth_px", "outpaint_depth_bias", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
+    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "seam_fill", "seam_jump_ratio", "seam_min_alpha", "seam_max_frac", "seam_color", "outpaint_edge_guard", "gen_scale_mult", "outpaint_smooth_px", "outpaint_depth_bias", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
     "flux_guidance", "prefill", "gen_color_fix", "depth_prior",
 ]
 
@@ -92,7 +96,9 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
         seam_fill=d.get("seam_fill", False),
         seam_jump_ratio=d.get("seam_jump_ratio", 1.1),
         seam_min_alpha=d.get("seam_min_alpha", 0.998),
-        seam_max_frac=d.get("seam_max_frac", 0.15),
+        seam_max_frac=d.get("seam_max_frac", 0.30),
+        seam_color=d.get("seam_color", "background"),
+        outpaint_edge_guard=d.get("outpaint_edge_guard", False),
         gen_scale_mult=d.get("gen_scale_mult", 0.6),
         outpaint_smooth_px=d.get("outpaint_smooth_px", 0),
         outpaint_depth_bias=d.get("outpaint_depth_bias", 0.0),
@@ -128,7 +134,8 @@ PRESETS = {
     "demo-8gb-min": dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0,
                          vlm_quant="4bit", vlm_thinking=False, flux_quant="auto", flux_max_side=768, offload_sharp=True,
                          remove_with="lama", shape_depth=False, far_field=False, cut_rubber_sheet=False, back_layer=False,
-                         edge_band=False, seam_fill=True, gen_scale_mult=1.5, outpaint_smooth_px=7, outpaint_depth_bias=0.02),
+                         edge_band=False, seam_fill=True, gen_scale_mult=1.5, outpaint_smooth_px=7, outpaint_depth_bias=0.02,
+                         outpaint_edge_guard=True, seam_color="background"),
 }
 
 

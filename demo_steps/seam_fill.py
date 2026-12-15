@@ -152,9 +152,9 @@ def seam_band(
     jump_ratio: float = 1.1,
     curv_ratio: float = 0.04,
     denoise_px: int = 2,
-    return_edges: bool = False,
+    return_info: bool = False,
 ):
-    """Returns (band, background_depth (nan outside band), width_px = widest band[, edges]).
+    """Returns (band, background_depth (nan outside band), width_px = widest band[, info: edges and the far-side pixels]).
 
     The band is the near side of real depth jumps, at most as wide as that edge's own parallax
     (+2 px, clipped to [min_px, max_px]). Which side is near is decided per edge: depth below the
@@ -165,7 +165,7 @@ def seam_band(
     disc = depth_jumps(dm, f_px, baseline, min_shift_px, jump_radius, jump_ratio, curv_ratio)
     if not disc.any():
         out = (np.zeros(shape, bool), np.full(shape, np.nan), 0)
-        return out + (disc,) if return_edges else out
+        return out + (dict(edges=disc, ref=np.zeros(shape, bool)),) if return_info else out
     lo, hi = local_min_max(dm, jump_radius)
     with np.errstate(invalid="ignore", divide="ignore"):
         shift = np.where(disc, parallax_px(lo, hi, f_px, baseline), 0.0)
@@ -178,9 +178,73 @@ def seam_band(
         mid = grow_fill(np.sqrt(lo * hi), disc, zone, steps=width + 1)  # each edge's own split depth
         finite = np.isfinite(dm) & np.isfinite(mid)
         band = zone & finite & (dm < mid)
-        ref = zone & finite & (dm >= mid)
+        ref = zone & finite & (dm >= mid) & ~(depth < mid)  # far side in the raw depth too (the median rounds corners)
     bg = grow_fill(dm, ref, band, steps=2 * width + 2)
     bg = box_mean(bg, band & np.isfinite(bg), smooth_px) if smooth_px > 0 else bg
     band &= np.isfinite(bg)
     bg = np.where(band, bg * (1.0 + depth_bias), np.nan)
-    return (band, bg, width, disc) if return_edges else (band, bg, width)
+    return (band, bg, width, dict(edges=disc, ref=ref)) if return_info else (band, bg, width)
+
+
+def background_colour_fill(rgb_u8: np.ndarray, band: np.ndarray, ref: np.ndarray, steps: int) -> np.ndarray:
+    """Colour the band from the far (background) side only: ring-by-ring spread of the ref pixels' colours.
+
+    LaMa on a thin band on the object's own surface sees mostly the object and paints it back (ghost);
+    the band's points sit at background depth, so they must carry background colour.
+    """
+    out = rgb_u8.copy()
+    known = ref & ~band
+    for c in range(3):
+        g = grow_fill(rgb_u8[..., c].astype(np.float64), known, band, steps)
+        out[..., c] = np.where(band & np.isfinite(g), np.clip(np.round(np.nan_to_num(g)), 0, 255), rgb_u8[..., c]).astype(np.uint8)
+    return out
+
+
+def colour_check(rgb_u8: np.ndarray, filled_u8: np.ndarray, band: np.ndarray, ref: np.ndarray, radius: int) -> dict:
+    """Mean RGB distance (0-255) of the seam colours to the nearby background and to the object they cover."""
+    if not band.any():
+        return dict(seam_mean_rgb=None, d_to_bg=None, d_to_fg=None)
+    bgm = np.stack([box_mean(rgb_u8[..., c].astype(np.float64), ref & ~band, radius) for c in range(3)], -1)
+    f = filled_u8[band].astype(np.float64)
+    ok = np.isfinite(bgm[band]).all(axis=1)
+    d_bg = float(np.linalg.norm(f[ok] - bgm[band][ok], axis=1).mean()) if ok.any() else None
+    d_fg = float(np.linalg.norm(f - rgb_u8[band].astype(np.float64), axis=1).mean())
+    return dict(seam_mean_rgb=[round(x, 1) for x in f.mean(axis=0)], d_to_bg=None if d_bg is None else round(d_bg, 1), d_to_fg=round(d_fg, 1))
+
+
+def outpaint_edge_guard(
+    uv_frame: np.ndarray, scales: np.ndarray, z: np.ndarray, f_px: float, alpha0: np.ndarray, min_alpha: float,
+    opacity: float = 0.95, aa_var: float = 0.3, guard: bool = True,
+):
+    """Keep margin splats from spilling into the frame at 0 deg where SHARP's edge is not opaque.
+
+    A splat d px outside the frame adds opacity*exp(-d^2 / (2 (s^2 + aa_var))) at the nearest frame pixel
+    (aa_var: gsplat's 0.3 px^2 anti-alias blur). Next to soft SHARP pixels, splats whose spill can reach
+    0.5/255 are shrunk, or dropped when even a point would spill. Returns (keep, new_scales, estimate).
+    """
+    h, w = alpha0.shape
+    u, v = uv_frame[:, 0], uv_frame[:, 1]
+    dx = np.maximum.reduce([-u, u - (w - 1), np.zeros_like(u)])
+    dy = np.maximum.reduce([-v, v - (h - 1), np.zeros_like(v)])
+    d2 = dx**2 + dy**2
+    uc = np.clip(np.round(u), 0, w - 1).astype(np.int64)
+    vc = np.clip(np.round(v), 0, h - 1).astype(np.int64)
+    a_min, _ = local_min_max(alpha0, 1)
+    soft = 1.0 - a_min[vc, uc]
+    s_px = scales[:, 0] * f_px / np.maximum(z, 1e-9)
+    limit = 2.0 * np.log(255.0 * opacity / 0.5)
+    keep = np.ones(len(u), bool)
+    s_new = s_px.copy()
+    if guard:
+        var_max = d2 / limit - aa_var
+        hit = (soft > 1.0 - min_alpha) & (opacity * np.exp(-0.5 * d2 / (s_px**2 + aa_var)) * soft * 255.0 >= 0.5)
+        keep = ~(hit & (var_max <= 0))
+        cap = hit & keep
+        s_new[cap] = np.minimum(s_px[cap], np.sqrt(var_max[cap]))
+    spill = opacity * np.exp(-0.5 * d2 / (s_new**2 + aa_var)) * soft * 255.0
+    leak = np.zeros((h, w))
+    np.maximum.at(leak, (vc[keep], uc[keep]), spill[keep])
+    est = dict(leak_px=int((leak >= 0.5).sum()), max_leak_u8=round(float(leak.max()), 2), n_dropped=int((~keep).sum()),
+               n_shrunk=int(((s_new < s_px) & keep).sum()))
+    new_scales = scales * (s_new / np.maximum(s_px, 1e-12))[:, None]
+    return keep, new_scales, est

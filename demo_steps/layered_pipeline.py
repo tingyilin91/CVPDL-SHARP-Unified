@@ -164,7 +164,8 @@ def run_layered_completion(
 
     completer = CanvasCompleter(backend=_FluxOnSlot(), seeds=cfg.seeds, prefill=make_prefill(mcfg.prefill), color_fix=cfg.gen_color_fix)
     remover = None
-    if cfg.remove_with == "lama":
+    needs_remover = cfg.back_layer or (cfg.seam_fill and cfg.seam_color != "background")
+    if cfg.remove_with == "lama" and needs_remover:  # minimal mode colours its seam without a model
         lama_fill = make_prefill("lama")  # falls back to OpenCV Telea (with a warning) if LaMa is not installed
 
         def _lama(rgb, mask, prompt, seed):

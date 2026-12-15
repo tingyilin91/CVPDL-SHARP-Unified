@@ -48,9 +48,14 @@ def build_summary(out: Path, pytest_rc: int, run_rc: int | None, pytest_log: Pat
     if seam:
         keys = ("width_px", "band_px", "band_frac", "kept_px", "n_lifted", "zero_view_est")
         lines.append("seam: " + ", ".join(f"{k}={seam.get(k)}" for k in keys))
+    if seam and seam.get("color_check"):
+        cc = seam["color_check"]
+        lines.append(f"seam colour: from={seam.get('coloured_from')}, mean_rgb={cc.get('seam_mean_rgb')}, "
+                     f"d_to_bg={cc.get('d_to_bg')}, d_to_fg={cc.get('d_to_fg')} (small d_to_bg, large d_to_fg = no ghost)")
     la = rep.get("layer_A")
     if la:
-        lines.append(f"layer_A: n_lifted={la.get('n_lifted')}, border_soft_px={la.get('border_soft_px')}, margins={rep.get('margins')}")
+        lines.append(f"layer_A: n_lifted={la.get('n_lifted')}, border_soft_px={la.get('border_soft_px')}, "
+                     f"zero_view_est={la.get('zero_view_est')}, margins={rep.get('margins')}")
     lines.append(f"warnings: {rep.get('warnings') or 'none'}")
     if vram:
         lines.append(f"vram: failed_step={vram.get('failed_step')}, flux={vram.get('flux')}, peak_gb={vram.get('peak_gb')}")

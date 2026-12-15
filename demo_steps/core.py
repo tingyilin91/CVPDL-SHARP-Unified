@@ -20,7 +20,7 @@ from .layer_lift import extrapolate_canvas_depth, fill_back_depth, lift_pixels
 from .reveal import back_layer_reveal, depth_edge_band, footprint_radius_px, outpaint_margins
 from .rubber_sheet import cut_rubber_sheet, orbit_baseline
 from .scene_parse import SceneLayout
-from .seam_fill import band_warning, box_mean, front_alpha, grow_fill, seam_band
+from .seam_fill import background_colour_fill, band_warning, box_mean, colour_check, front_alpha, grow_fill, outpaint_edge_guard, seam_band
 from .shape_depth import (
     choose_normal,
     disc_normal_candidates,
@@ -80,9 +80,11 @@ class LayeredConfig:
     seam_jump_ratio: float = 1.1  # ... larger than this ratio
     seam_curv_ratio: float = 0.04  # ... where inverse depth bends (planes and slopes never qualify)
     seam_denoise_px: int = 2  # 5x5 median before edge detection (single splats peeking through)
-    seam_max_frac: float = 0.15  # warn when the band covers more of the image than this
+    seam_color: str = "background"  # "background": spread far-side colours into the band; "remover": LaMa/FLUX on the band
+    seam_max_frac: float = 0.30  # close-up photos have many real edges (cup photo: 21% with clean edges)  # warn when the band covers more of the image than this
     seam_min_alpha: float = 0.998  # seam points only where SHARP is this opaque at 0 deg (no show-through)
     seam_alpha_radius: int = 3  # ... over this neighbourhood (a 1.5x splat spills ~3 px)
+    outpaint_edge_guard: bool = False  # shrink/drop margin splats that would show through soft SHARP edges at 0 deg
     outpaint_depth_bias: float = 0.0
     outpaint_smooth_px: int = 0  # box-smooth the outpaint depth (inverse depth) so the margin does not crack
 
@@ -311,13 +313,13 @@ def run_layered_core(
         margins = outpaint_margins(K, W, H, poses, float(np.percentile(edge, cfg.outpaint_depth_pct)), pad=cfg.outpaint_pad)
     seam = np.zeros((H, W), dtype=bool)
     if cfg.seam_fill:
-        seam, seam_bg, seam_w, seam_edges = seam_band(
+        seam, seam_bg, seam_w, seam_info = seam_band(
             depth_full, scene.f_px, orbit_baseline(np.asarray(pivot), cfg.orbit_deg), min_shift_px=cfg.min_shift_px,
             jump_radius=cfg.seam_jump_radius, min_px=cfg.seam_min_px, max_px=cfg.seam_max_px, smooth_px=cfg.seam_smooth_px,
             depth_bias=cfg.seam_depth_bias, jump_ratio=cfg.seam_jump_ratio, curv_ratio=cfg.seam_curv_ratio,
-            denoise_px=cfg.seam_denoise_px, return_edges=True,
+            denoise_px=cfg.seam_denoise_px, return_info=True,
         )
-        images["seam_edges"] = seam_edges
+        images["seam_edges"] = seam_info["edges"]
         images["seam_depth_mm"] = np.clip(np.nan_to_num(depth_full * 1000.0, posinf=0.0), 0, 65535).astype(np.uint16)
         rep["seam"] = dict(width_px=seam_w, band_px=int(seam.sum()), band_frac=round(float(seam.mean()), 4))
         warn = band_warning(seam, cfg.seam_max_frac)
@@ -351,7 +353,7 @@ def run_layered_core(
     n_before = len(scene.means)
     b_by = remover if remover is not None else completer
     if completer is not None:
-        need_b = (revealed.any() or seam.any()) and remover is None
+        need_b = (revealed.any() or (seam.any() and cfg.seam_color != "background")) and remover is None
         wanted = ([prompt] if need_b else []) + ([prompt_a] if any(margins.values()) else [])
         if wanted:
             completer.prepare(list(dict.fromkeys(wanted)))
@@ -366,13 +368,19 @@ def run_layered_core(
         keep = dedup_fn(scene.means, gb["means"], min_dist) if cfg.dedup_generated else np.ones(len(gb["means"]), bool)
         tags = _append(scene, tags, _subset(gb, keep), TAG_GENERATED)
         rep["layer_B"] = dict(info_b, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()))
-    if b_by is not None and seam.any():
-        img_s, info_s = b_by.complete(rgb_u8, seam, prompt)
+    if seam.any() and (cfg.seam_color == "background" or b_by is not None):
+        if cfg.seam_color == "background":
+            img_s = background_colour_fill(rgb_u8, seam, seam_info["ref"], steps=2 * seam_w + 2)
+            info_s = dict(coloured_from="background")
+        else:
+            img_s, info_s = b_by.complete(rgb_u8, seam, prompt)
+            info_s = dict(info_s, coloured_from="remover" if remover is not None else "flux")
+        rep["seam"]["color_check"] = colour_check(rgb_u8, img_s, seam, seam_info["ref"], seam_w)
         images["inpaint_seam"] = img_s
         gs = lift_pixels(img_s, seam_bg, seam, K, scale_mult=cfg.gen_scale_mult)
         keep = dedup_fn(scene.means, gs["means"], min_dist) if cfg.dedup_generated else np.ones(len(gs["means"]), bool)
         tags = _append(scene, tags, _subset(gs, keep), TAG_GENERATED)
-        rep["seam"].update(info_s, n_lifted=int(keep.sum()), removed_with="remover" if remover is not None else "flux")
+        rep["seam"].update(info_s, n_lifted=int(keep.sum()))
     if completer is not None and any(margins.values()):
         canvas, cmask = make_outpaint_canvas(rgb_u8, margins)
         img_a, info_a = completer.complete(canvas, cmask, prompt_a)
@@ -388,13 +396,19 @@ def run_layered_core(
         if cfg.outpaint_depth_bias > 0:  # generated margin sits just behind SHARP's edge, never on top of it
             cdepth = np.where(cmask, cdepth * (1.0 + cfg.outpaint_depth_bias), cdepth)
         ga = lift_pixels(img_a, cdepth, cmask, Kc, scale_mult=cfg.gen_scale_mult)
+        a0 = front_alpha(scene.means[:n_before], scene.opacities[:n_before], K, W, H, np.full((H, W), np.inf))
+        uv_f = ga["uv"] - np.array([margins["left"], margins["top"]], dtype=np.float64)
+        g_keep, g_scales, est_a = outpaint_edge_guard(
+            uv_f, ga["scales"], ga["means"][:, 2], float(K[0, 0]), a0, cfg.seam_min_alpha, guard=cfg.outpaint_edge_guard
+        )
+        ga["scales"] = g_scales
+        ga = _subset(ga, g_keep)
         keep = dedup_fn(scene.means, ga["means"], min_dist) if cfg.dedup_generated else np.ones(len(ga["means"]), bool)
         ga = _subset(ga, keep)
         tag_a = np.where((far_depth is not None) & (ga["means"][:, 2] >= 0.9 * (far_depth or np.inf)), TAG_FAR_FIELD, TAG_GENERATED)
         tags = _append(scene, tags, ga, tag_a)
         rep["layer_A"] = dict(info_a, n_lifted=int(keep.sum()), canvas_hw=list(canvas.shape[:2]))
-        # 0-deg estimate for the margin: its splats can spill ~2 px into the frame where SHARP is soft there
-        a0 = front_alpha(scene.means[:n_before], scene.opacities[:n_before], K, W, H, np.full((H, W), np.inf))
+        rep["layer_A"]["zero_view_est"] = est_a
         ring = np.ones((H, W), bool)
         ring[2:-2, 2:-2] = False
         rep["layer_A"]["border_soft_px"] = int((ring & (a0 < cfg.seam_min_alpha)).sum())

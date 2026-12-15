@@ -57,15 +57,23 @@ class _Rec:
 
 
 MIN = dict(shape_depth=False, far_field=False, cut_rubber_sheet=False, back_layer=False, edge_band=False,
-           seam_fill=True, gen_scale_mult=1.5, outpaint_smooth_px=7, outpaint_depth_bias=0.02)
+           seam_fill=True, gen_scale_mult=1.5, outpaint_smooth_px=7, outpaint_depth_bias=0.02, outpaint_edge_guard=True)
 
 
-def _run(cfg=None, **kw):
+def _two_colour_rgb():
+    """Object red, background blue: seam points must come out blue (background), never red."""
+    rgb = np.empty((H, W, 3), np.uint8)
+    rgb[:] = (30, 30, 200)
+    rgb[BOX[1] : BOX[3], BOX[0] : BOX[2]] = (200, 30, 30)
+    return rgb
+
+
+def _run(cfg=None, rgb=None, **kw):
     sc, layout, masks, K = _scene(**kw)
     orig = SceneArrays(*(np.copy(getattr(sc, f)) for f in ("means", "scales", "quats", "colors", "opacities")), F, W, H)
     flux, lama = _Rec((90, 90, 90)), _Rec((10, 200, 10))
     res = run_layered_core(
-        sc, np.full((H, W, 3), 90, np.uint8), layout, masks,
+        sc, np.full((H, W, 3), 90, np.uint8) if rgb is None else rgb, layout, masks,
         CanvasCompleter(backend=flux, seeds=(0,), prefill=None, color_fix=False), np.array([0.0, 0.0, 1.0]), None,
         LayeredConfig(**dict(MIN, **(cfg or {}))), dedup_fn=grid_dedup,
         remover=CanvasCompleter(backend=lama, seeds=(0,), prefill=None, color_fix=False),
@@ -101,11 +109,28 @@ def test_seam_band_is_thin_and_on_the_near_side():
     assert not band[v0 + w + 1 : v1 - w - 1, u0 + w + 1 : u1 - w - 1].any()  # no whole-object removal
 
 
-def test_lama_only_on_seam_and_flux_only_outpaints():
+def test_seam_needs_no_model_and_flux_only_outpaints():
+    """v4: seam colour comes from the background side, so LaMa is not called at all."""
     res, _, _, flux, lama = _run()
-    lama_gens = [c for c in lama.calls if c[0] == "gen"]
-    assert len(lama_gens) == 1 and lama_gens[0][2] == int(res.images["seam_band"].sum())
+    assert not [c for c in lama.calls if c[0] == "gen"]
+    assert res.report["seam"]["coloured_from"] == "background"
     assert len([c for c in flux.calls if c[0] == "gen"]) == 1
+
+
+def test_seam_points_take_background_colour_not_the_object():
+    """Laptop v3 video: seam points carried the cup's blue and the cork's beige at background depth (ghost cup)."""
+    from demo_steps.layer_lift import srgb_to_linear
+
+    res, orig, *_ = _run(rgb=_two_colour_rgb())
+    n0, n = len(orig.means), res.report["seam"]["n_lifted"]
+    assert n > 0
+    c = res.scene.colors[n0 : n0 + n]
+    blue = srgb_to_linear(np.array([30, 30, 200]) / 255.0)
+    red = srgb_to_linear(np.array([200, 30, 30]) / 255.0)
+    assert np.all(np.abs(c - blue).max(axis=1) < 0.02)
+    assert np.all(np.abs(c - red).max(axis=1) > 0.3)
+    chk = res.report["seam"]["color_check"]
+    assert chk["d_to_bg"] < 5 and chk["d_to_fg"] > 200
 
 
 def test_seam_depth_is_background_and_smooth():
@@ -177,3 +202,20 @@ def test_border_softness_is_reported():
     assert res.report["layer_A"]["border_soft_px"] > 0
     res, *_ = _run()
     assert res.report["layer_A"]["border_soft_px"] == 0
+
+
+def test_outpaint_does_not_show_through_soft_frame_edges():
+    """Laptop v3: changed_px_border 3840 at 0 deg (outpaint splats spilling into soft SHARP edges)."""
+    res, *_ = _run(opacity=0.9)
+    assert res.report["layer_A"]["border_soft_px"] > 0
+    assert res.report["layer_A"]["zero_view_est"]["leak_px"] == 0
+    off, *_ = _run(cfg=dict(outpaint_edge_guard=False), opacity=0.9)
+    assert off.report["layer_A"]["zero_view_est"]["leak_px"] > 0
+
+
+def test_outpaint_guard_keeps_the_path_ends_covered():
+    res, orig, K, *_ = _run(opacity=0.9)
+    r = footprint_radius_px(res.scene.means, res.scene.scales, F)
+    for yaw in (-12.0, 12.0):
+        d = zbuffer_depth(res.scene.means, K, W, H, w2c=orbit_w2c(np.array([0.0, 0.0, 1.0]), DOWN, yaw), radius_px=r)
+        assert int((~np.isfinite(d)).sum()) < 0.01 * W * H, yaw
