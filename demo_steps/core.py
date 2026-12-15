@@ -19,6 +19,7 @@ from .layer_lift import extrapolate_canvas_depth, fill_back_depth, lift_pixels
 from .reveal import back_layer_reveal, depth_edge_band, footprint_radius_px, outpaint_margins
 from .rubber_sheet import cut_rubber_sheet, orbit_baseline
 from .scene_parse import SceneLayout
+from .seam_fill import box_mean, seam_band
 from .shape_depth import (
     choose_normal,
     disc_normal_candidates,
@@ -66,6 +67,14 @@ class LayeredConfig:
     # Lift every pixel of the B mask (as SHARP_DEMO does), not only the pixels the 6-pose reveal check
     # sampled; the sampled set came out as a grid and rendered as stripes.
     lift_whole_mask: bool = True
+    # Minimal mode ("SHARP untouched, fill only what it lacks"): thin seam band behind depth edges
+    seam_fill: bool = False
+    seam_min_px: int = 10
+    seam_max_px: int = 20
+    seam_smooth_px: int = 7
+    seam_depth_bias: float = 0.02  # seam points sit slightly behind the background they continue
+    outpaint_depth_bias: float = 0.0
+    outpaint_smooth_px: int = 0  # box-smooth the outpaint depth (inverse depth) so the margin does not crack
 
 
 @dataclass
@@ -290,6 +299,14 @@ def run_layered_core(
         edge = np.r_[depth_full[:, :4].ravel(), depth_full[:, -4:].ravel(), depth_full[:4].ravel(), depth_full[-4:].ravel()]
         edge = edge[np.isfinite(edge)]
         margins = outpaint_margins(K, W, H, poses, float(np.percentile(edge, cfg.outpaint_depth_pct)), pad=cfg.outpaint_pad)
+    seam = np.zeros((H, W), dtype=bool)
+    if cfg.seam_fill:
+        seam, seam_bg, seam_w = seam_band(
+            depth_full, scene.f_px, orbit_baseline(np.asarray(pivot), cfg.orbit_deg), cfg.min_shift_px, cfg.rubber_window,
+            cfg.seam_min_px, cfg.seam_max_px, cfg.seam_smooth_px, cfg.seam_depth_bias,
+        )
+        rep["seam"] = dict(width_px=seam_w, band_px=int(seam.sum()))
+        images["seam_band"] = seam
     rep.update(revealed_px=int(revealed.sum()), object_px=int(obj.sum()), margins=margins)
     images.update(object_mask=obj, revealed_mask=revealed)
 
@@ -302,7 +319,8 @@ def run_layered_core(
     n_before = len(scene.means)
     b_by = remover if remover is not None else completer
     if completer is not None:
-        wanted = ([prompt] if revealed.any() and remover is None else []) + ([prompt_a] if any(margins.values()) else [])
+        need_b = (revealed.any() or seam.any()) and remover is None
+        wanted = ([prompt] if need_b else []) + ([prompt_a] if any(margins.values()) else [])
         if wanted:
             completer.prepare(list(dict.fromkeys(wanted)))
     if b_by is not None and revealed.any():
@@ -316,6 +334,13 @@ def run_layered_core(
         keep = dedup_fn(scene.means, gb["means"], min_dist) if cfg.dedup_generated else np.ones(len(gb["means"]), bool)
         tags = _append(scene, tags, _subset(gb, keep), TAG_GENERATED)
         rep["layer_B"] = dict(info_b, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()))
+    if b_by is not None and seam.any():
+        img_s, info_s = b_by.complete(rgb_u8, seam, prompt)
+        images["inpaint_seam"] = img_s
+        gs = lift_pixels(img_s, seam_bg, seam, K, scale_mult=cfg.gen_scale_mult)
+        keep = dedup_fn(scene.means, gs["means"], min_dist) if cfg.dedup_generated else np.ones(len(gs["means"]), bool)
+        tags = _append(scene, tags, _subset(gs, keep), TAG_GENERATED)
+        rep["seam"].update(info_s, n_lifted=int(keep.sum()), removed_with="remover" if remover is not None else "flux")
     if completer is not None and any(margins.values()):
         canvas, cmask = make_outpaint_canvas(rgb_u8, margins)
         img_a, info_a = completer.complete(canvas, cmask, prompt_a)
@@ -324,6 +349,12 @@ def run_layered_core(
         depth_all = zbuffer_depth(scene.means[: n_before], K, W, H)  # includes the far field
         depth_all = fill_back_depth(depth_all, ~np.isfinite(depth_all))
         cdepth, Kc = extrapolate_canvas_depth(depth_all, margins, K, prior_inv_depth=prior)
+        if cfg.outpaint_smooth_px > 0:
+            inv = np.where(np.isfinite(cdepth) & (cdepth > 0), 1.0 / np.maximum(cdepth, 1e-9), np.nan)
+            sm = box_mean(inv, cmask & np.isfinite(inv), cfg.outpaint_smooth_px)
+            cdepth = np.where(cmask & np.isfinite(sm) & (sm > 0), 1.0 / np.maximum(sm, 1e-9), cdepth)
+        if cfg.outpaint_depth_bias > 0:  # generated margin sits just behind SHARP's edge, never on top of it
+            cdepth = np.where(cmask, cdepth * (1.0 + cfg.outpaint_depth_bias), cdepth)
         ga = lift_pixels(img_a, cdepth, cmask, Kc, scale_mult=cfg.gen_scale_mult)
         keep = dedup_fn(scene.means, ga["means"], min_dist) if cfg.dedup_generated else np.ones(len(ga["means"]), bool)
         ga = _subset(ga, keep)

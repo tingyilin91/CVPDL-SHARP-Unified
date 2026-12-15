@@ -2,6 +2,7 @@
 
 分支 `demo-steps` 把 demo 的 8 步加進統一 pipeline，現有 Stage 0–3 不變（預設仍是 `--bg-mode recursive`）。
 8 GB 顯卡（例如 RTX 3070 Laptop）用 `--preset demo-8gb`；16 GB 以上用 `--preset demo`。
+只補 SHARP 缺的地方、SHARP 的點完全不動：`--preset demo-8gb-min`（見第 4b 節）。
 
 ## 0. 新電腦需求（估計）
 | 項目 | 需求 |
@@ -61,7 +62,7 @@ Qwen3.5 需要很新的 transformers；若載入失敗，改裝 `pip install git
 ```powershell
 python -m pytest tests -q
 ```
-應該是 67 passed。
+應該是 75 passed。
 
 ## 4. 單張圖片
 ```powershell
@@ -96,6 +97,20 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo -o output
   alpha（黑 = 沒畫到），`low_alpha_px` 是 alpha<0.5 的像素數。比 `holes_yaw*.png` 可信。
 - 影片多一欄 **filled only (tag 3)**：只畫生成的點，看補層到底補在哪裡。影片也改成沿第 6 步預測用的同一條重力軸路徑。
 
+## 4b. 最小改動模式 `--preset demo-8gb-min`
+```powershell
+python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb-min -o outputs\photo_min
+```
+- SHARP 的高斯點一個都不刪、不切、不移；只「加」兩種點（tag 3）：
+  1. 畫框外：FLUX 只補邊框外一圈，深度在 inverse depth 上平滑（`--outpaint-smooth-px 7`）並往後推 2%（`--outpaint-depth-bias 0.02`）。
+  2. 深度斷層：只在斷層的近側畫 10–20 px 的細帶（寬度依 ±12° 的視差決定），LaMa 只補這條帶，
+     深度取附近背景平滑後再往後推 2%，所以 0° 時被 SHARP 的前景擋住。不移除整個物件。
+- 生成點的大小 = 像素足跡 ×1.5（`--gen-scale-mult 1.5`），點和點之間不會裂開。
+- 等於 `demo-8gb` 再加：`--no-shape-depth --no-far-field --no-cut-rubber-sheet --no-back-layer --no-edge-band --seam-fill`。
+- 新輸出：`seam_band.png`（細帶位置）、`inpaint_seam.png`（LaMa 補完的圖）、`layered_report.json` 的 `seam`
+  （`width_px`、`band_px`、`n_lifted`）、`coverage_gsplat.json` 的 `zero_view_diff`（0° 時和 SHARP 的差，應為 0）、`zero_view_diff.png`。
+- 限制：細帶最寬 20 px，前後深度差很大（±12° 視差超過 20 px）的地方仍可能有細縫。
+
 Windows 注意：NVIDIA 驅動可能在顯存不夠時偷用系統記憶體（工作管理員的「共用 GPU 記憶體」上升），
 這時不會 OOM 但會非常慢。若第 7 步異常慢，看 `vram_report.json` 的峰值是否接近 8 GB，改用 Q3_K_S 或降 `--flux-max-side 640`。
 
@@ -112,6 +127,7 @@ Windows 注意：NVIDIA 驅動可能在顯存不夠時偷用系統記憶體（�
 | `--remove-with flux` | 移除物件也用 FLUX（16 GB `--preset demo` 的預設） |
 | `--lift-revealed-only` | 只在預測會露出的像素放點（舊行為，會出現條紋） |
 | `--no-edge-band` | 只補物件遮罩背後（舊行為） |
+| `--seam-fill` | 只在深度斷層近側補 10–20 px 細帶（`demo-8gb-min` 預設開） |
 | `--flux-seeds 0` | 只跑一個種子（省一半第 7 步時間） |
 | `--no-gen-color-fix`、`--no-depth-prior`、`--prefill telea` | 對應的小步驟 |
 | `--bg-mode recursive` | 改回補圖後重跑 SHARP（「重跑 SHARP vs 後方深度」消融） |

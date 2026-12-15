@@ -1,0 +1,129 @@
+"""'SHARP untouched, only fill what it lacks' (James, 2026-12-15, after the LaMa laptop run).
+
+The LaMa run left a ghost cup (whole-object removal), and the per-pixel back layer shattered into
+stripes at +-12 deg, while SHARP alone was clean except the frame-edge strip and thin edge streaks.
+Minimal mode keeps every SHARP Gaussian as is, outpaints only the frame edge, and fills a thin
+seam band on the near side of depth edges (LaMa on that band only, background depth, bigger splats).
+"""
+
+import numpy as np
+
+from demo_steps import TAG_GENERATED
+from demo_steps.camera_path import orbit_w2c
+from demo_steps.canvas_inpaint import CanvasCompleter
+from demo_steps.core import LayeredConfig, SceneArrays, grid_dedup, run_layered_core
+from demo_steps.coverage import zero_view_diff
+from demo_steps.geometry import intrinsics, pixel_grid, unproject, zbuffer_depth
+from demo_steps.reveal import footprint_radius_px
+from demo_steps.scene_parse import SceneItem, SceneLayout
+
+W, H, F = 538, 359, 448.5  # the laptop's cup photo
+BOX = (200, 100, 340, 300)
+DOWN = np.array([0.0, 1.0, 0.0])
+
+
+def _scene(z_front=1.0, z_wall=1.12):
+    K = intrinsics(F, W, H)
+    uv = pixel_grid(H, W)
+    u, v = uv[:, 0], uv[:, 1]
+    front = (u >= BOX[0]) & (u < BOX[2]) & (v >= BOX[1]) & (v < BOX[3])
+    z = np.where(front, z_front, z_wall)
+    xyz = unproject(uv, z, K)
+    n = len(xyz)
+    rng = np.random.default_rng(0)
+    sc = SceneArrays(xyz, np.full((n, 3), 0.6 * z[:, None] / F), np.tile([1.0, 0, 0, 0], (n, 1)),
+                     rng.uniform(0, 1, (n, 3)), np.full(n, 0.9), F, W, H)
+    layout = SceneLayout(items=[SceneItem("cup", "object", "cylinder", True, BOX), SceneItem("wall", "surface", "plane", True, (0, 0, W, H))],
+                         edges={"left": "wall", "right": "wall", "top": "wall", "bottom": "table"}, background="a wall")
+    return sc, layout, [front.reshape(H, W), (~front).reshape(H, W)], K
+
+
+class _Rec:
+    def __init__(self, fill):
+        self.calls, self.fill = [], fill
+
+    def prepare(self, prompts):
+        self.calls.append(("prepare", tuple(prompts)))
+
+    def __call__(self, rgb, mask, prompt, seed):
+        self.calls.append(("gen", prompt, int(mask.sum())))
+        out = rgb.copy()
+        out[mask] = self.fill
+        return out
+
+
+MIN = dict(shape_depth=False, far_field=False, cut_rubber_sheet=False, back_layer=False, edge_band=False,
+           seam_fill=True, gen_scale_mult=1.5, outpaint_smooth_px=7, outpaint_depth_bias=0.02)
+
+
+def _run(**kw):
+    sc, layout, masks, K = _scene(**kw)
+    orig = SceneArrays(*(np.copy(getattr(sc, f)) for f in ("means", "scales", "quats", "colors", "opacities")), F, W, H)
+    flux, lama = _Rec((90, 90, 90)), _Rec((10, 200, 10))
+    res = run_layered_core(
+        sc, np.full((H, W, 3), 90, np.uint8), layout, masks,
+        CanvasCompleter(backend=flux, seeds=(0,), prefill=None, color_fix=False), np.array([0.0, 0.0, 1.0]), None,
+        LayeredConfig(**MIN), dedup_fn=grid_dedup,
+        remover=CanvasCompleter(backend=lama, seeds=(0,), prefill=None, color_fix=False),
+    )
+    return res, orig, K, flux, lama
+
+
+def test_sharp_gaussians_untouched():
+    res, orig, *_ = _run()
+    n0 = len(orig.means)
+    for f in ("means", "scales", "quats", "colors", "opacities"):
+        assert np.array_equal(getattr(res.scene, f)[:n0], getattr(orig, f)), f
+    assert (res.tags[:n0] == 0).all() and (res.tags[n0:] == TAG_GENERATED).all()
+    assert res.report["n_added"] > 0
+
+
+def test_zero_degree_view_identical_to_sharp():
+    res, orig, K, *_ = _run()
+    d_sharp = zbuffer_depth(orig.means, K, W, H, radius_px=footprint_radius_px(orig.means, orig.scales, F))
+    d_ours = zbuffer_depth(res.scene.means, K, W, H, radius_px=footprint_radius_px(res.scene.means, res.scene.scales, F))
+    assert np.array_equal(d_sharp, d_ours)
+
+
+def test_seam_band_is_thin_and_on_the_near_side():
+    res, *_ = _run()
+    band = res.images["seam_band"]
+    u0, v0, u1, v1 = BOX
+    inside = np.zeros((H, W), bool)
+    inside[v0:v1, u0:u1] = True
+    assert band.any() and not (band & ~inside).any()
+    w = res.report["seam"]["width_px"]
+    assert 10 <= w <= 20
+    assert not band[v0 + w + 1 : v1 - w - 1, u0 + w + 1 : u1 - w - 1].any()  # no whole-object removal
+
+
+def test_lama_only_on_seam_and_flux_only_outpaints():
+    res, _, _, flux, lama = _run()
+    lama_gens = [c for c in lama.calls if c[0] == "gen"]
+    assert len(lama_gens) == 1 and lama_gens[0][2] == int(res.images["seam_band"].sum())
+    assert len([c for c in flux.calls if c[0] == "gen"]) == 1
+
+
+def test_seam_depth_is_background_and_smooth():
+    res, orig, K, *_ = _run()
+    n_seam = res.report["seam"]["n_lifted"]
+    n0 = len(orig.means)
+    z = res.scene.means[n0 : n0 + n_seam, 2]
+    assert n_seam == int(res.images["seam_band"].sum())
+    assert np.all(z >= 1.12) and np.all(z < 1.12 * 1.05)
+
+
+def test_no_cracks_at_the_path_ends():
+    res, _, K, *_ = _run()
+    r = footprint_radius_px(res.scene.means, res.scene.scales, F)
+    for yaw in (-12.0, 12.0):
+        d = zbuffer_depth(res.scene.means, K, W, H, w2c=orbit_w2c(np.array([0.0, 0.0, 1.0]), DOWN, yaw), radius_px=r)
+        assert int((~np.isfinite(d)).sum()) == 0, yaw
+
+
+def test_zero_view_diff():
+    a = np.zeros((4, 5, 3), np.uint8)
+    b = a.copy()
+    b[1, 2] = (30, 0, 0)
+    rep = zero_view_diff(a, b)
+    assert rep["max_abs"] == 30 and rep["changed_px"] == 1 and abs(rep["mean_abs"] - 30 / 60) < 1e-9

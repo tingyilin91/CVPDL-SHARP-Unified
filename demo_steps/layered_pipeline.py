@@ -186,6 +186,8 @@ def run_layered_completion(
         keep = deduplicate_points(torch.from_numpy(existing).float(), torch.from_numpy(cand).float(), min_dist)
         return keep.cpu().numpy()
 
+    n0 = len(sc.means)
+    sharp_ref = (sc.means.copy(), sc.scales.copy(), sc.quats.copy(), sc.colors.copy(), sc.opacities.copy())
     try:
         res = run_layered_core(
             sc, rgb0, layout, masks, completer, pivot.detach().cpu().numpy().astype(np.float64), gravity, cfg, tags, prior_fn=prior_fn, dedup_fn=dedup_fn,
@@ -204,7 +206,17 @@ def run_layered_completion(
             arr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
         cv2.imwrite(str(output_dir / f"{name}.png"), arr)
 
-    g_final = _from_arrays(g_in, res.scene, meta.color_space, device)
+    out_arrays = (res.scene.means, res.scene.scales, res.scene.quats, res.scene.colors, res.scene.opacities)
+    if all(np.array_equal(a[:n0], b) for a, b in zip(out_arrays, sharp_ref)):
+        # SHARP's own Gaussians untouched (minimal mode): keep its tensors bit-exact, append the new ones
+        from cvpdl_utils import concat_gaussians, squeeze_gs
+
+        new = SceneArrays(*(a[n0:] for a in out_arrays), res.scene.f_px, res.scene.width, res.scene.height)
+        g_new = _from_arrays(g_in, new, meta.color_space, device)
+        m, s_, q, c, o = squeeze_gs(g_new)
+        g_final = concat_gaussians(g_in, m, s_, q, c, o)
+    else:
+        g_final = _from_arrays(g_in, res.scene, meta.color_space, device)
     report = dict(res.report, layout=json.loads(layout_to_json(layout)), seconds_total=round(time.time() - t0, 2))
     report["vram"] = dict(peak_gb=memlog.as_dict(), flux=flux.choice, gpu_events=slot.events)
     report["tag_counts"] = {int(k): int(v) for k, v in zip(*np.unique(res.tags, return_counts=True))}

@@ -13,9 +13,10 @@ from .vram import FLUX_QUANT_CHOICES
 _OPTS = [
     click.option("--bg-mode", type=click.Choice(["recursive", "layered"]), default="recursive", show_default=True,
                  help="recursive: 現有 Stage 2（補圖後重跑 SHARP）；layered: demo 第 2-8 步（補出像素取後方深度）"),
-    click.option("--preset", type=click.Choice(["none", "demo", "demo-8gb"]), default="none", show_default=True,
+    click.option("--preset", type=click.Choice(["none", "demo", "demo-8gb", "demo-8gb-min"]), default="none", show_default=True,
                  help="demo = --no-fg --bg-mode layered --orbit-deg 12 --demo-yaw-range 12；"
-                      "demo-8gb 另加 --vlm-quant 4bit --flux-max-side 768（8 GB 顯卡）。明確給的參數優先"),
+                      "demo-8gb 另加 --vlm-quant 4bit --flux-max-side 768 --remove-with lama（8 GB 顯卡）；"
+                      "demo-8gb-min 不動 SHARP 的點，只補畫框外與深度斷層的窄縫。明確給的參數優先"),
     click.option("--parse", "parse_mode", type=click.Choice(["vlm", "rembg"]), default="vlm", show_default=True, help="第 2 步：Qwen+SAM 或 rembg 單一前景"),
     click.option("--vlm-model", type=str, default="Qwen/Qwen3.5-4B", show_default=True),
     click.option("--vlm-quant", type=click.Choice(["none", "4bit"]), default="none", show_default=True, help="Qwen 權重 4-bit（bitsandbytes NF4，約 3.5 GB）"),
@@ -34,6 +35,11 @@ _OPTS = [
                  help="第 7 步 B 版（移除物件後的背景）用 FLUX 或 LaMa；畫框外 A 版一律 FLUX"),
     click.option("--lift-whole-mask/--lift-revealed-only", default=True, show_default=True,
                  help="第 8 步：物件背後整片都放點（demo 做法），或只放在預測會露出的像素"),
+    click.option("--seam-fill/--no-seam-fill", default=False, show_default=True,
+                 help="最小改動：深度斷層近側補一條 10-20 px 窄帶（LaMa 上色、背景深度）"),
+    click.option("--gen-scale-mult", type=float, default=0.6, show_default=True, help="生成點大小 = 倍數 x 像素範圍"),
+    click.option("--outpaint-smooth-px", type=int, default=0, show_default=True, help="畫框外深度平滑半徑（px）"),
+    click.option("--outpaint-depth-bias", type=float, default=0.0, show_default=True, help="畫框外生成點往後推的比例"),
     click.option("--edge-band/--no-edge-band", default=True, show_default=True, help="第 6 步：非物件的深度斷層後方也補（不只物件遮罩）"),
     click.option("--dedup-generated/--no-dedup-generated", default=False, show_default=True,
                  help="第 8 步：生成點和 SHARP 點做 3%% 去重（消融用；開了會在邊緣破洞）"),
@@ -52,7 +58,7 @@ _OPTS = [
 
 DEMO_KEYS = [
     "bg_mode", "preset", "parse_mode", "vlm_model", "vlm_quant", "vlm_thinking", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
-    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
+    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "seam_fill", "gen_scale_mult", "outpaint_smooth_px", "outpaint_depth_bias", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
     "flux_guidance", "prefill", "gen_color_fix", "depth_prior",
 ]
 
@@ -80,6 +86,10 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
         dedup_generated=d.get("dedup_generated", False),
         remove_with=d.get("remove_with", "flux"),
         lift_whole_mask=d.get("lift_whole_mask", True),
+        seam_fill=d.get("seam_fill", False),
+        gen_scale_mult=d.get("gen_scale_mult", 0.6),
+        outpaint_smooth_px=d.get("outpaint_smooth_px", 0),
+        outpaint_depth_bias=d.get("outpaint_depth_bias", 0.0),
         seeds=tuple(int(s) for s in str(d["flux_seeds"]).split(",") if s.strip()),
         gen_color_fix=d["gen_color_fix"],
     )
@@ -107,6 +117,12 @@ PRESETS = {
     "demo-8gb": dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0,
                      vlm_quant="4bit", vlm_thinking=False, flux_quant="auto", flux_max_side=768, offload_sharp=True,
                      remove_with="lama"),
+    # "SHARP untouched, fill only what it lacks": no shape fix, far-field push, cut or object removal;
+    # FLUX outpaints the frame edge, LaMa colours a thin seam band behind depth edges
+    "demo-8gb-min": dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0,
+                         vlm_quant="4bit", vlm_thinking=False, flux_quant="auto", flux_max_side=768, offload_sharp=True,
+                         remove_with="lama", shape_depth=False, far_field=False, cut_rubber_sheet=False, back_layer=False,
+                         edge_band=False, seam_fill=True, gen_scale_mult=1.5, outpaint_smooth_px=7, outpaint_depth_bias=0.02),
 }
 
 

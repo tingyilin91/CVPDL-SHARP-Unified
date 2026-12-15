@@ -55,7 +55,7 @@ def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: d
 
     from cvpdl_utils import build_intrinsics
     from demo_steps.camera_path import video_w2c
-    from demo_steps.coverage import coverage_report
+    from demo_steps.coverage import coverage_report, zero_view_diff
 
     device = pivot.device
     (w, h) = meta.resolution_px
@@ -66,7 +66,11 @@ def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: d
     grav = np.asarray(layered_report.get("gravity", [0.0, 1.0, 0.0]), dtype=np.float64)
     result = {}
     out_dir.mkdir(parents=True, exist_ok=True)
+    zero_view = {}
     for name, g in methods.items():
+        w2c0 = torch.as_tensor(video_w2c(piv, grav, 0.0), dtype=torch.float32, device=device)
+        out0 = renderer(g, extrinsics=w2c0[None], intrinsics=intr[None], image_width=w, image_height=h)
+        zero_view[name] = (out0.color[0].permute(1, 2, 0).clamp(0, 1) * 255.0).byte().cpu().numpy()
         alphas = {}
         for yaw in (-deg, deg):
             w2c = torch.as_tensor(video_w2c(piv, grav, yaw), dtype=torch.float32, device=device)
@@ -76,8 +80,19 @@ def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: d
         for k, img in imgs.items():
             cv2.imwrite(str(out_dir / f"coverage_{name}_yaw{k}.png"), img)
         result[name] = rep
+    names = list(methods)
+    if len(names) >= 2:
+        # 0° check: the source view should not change when SHARP's own Gaussians are untouched
+        d = zero_view_diff(zero_view[names[0]], zero_view[names[1]])
+        result["zero_view_diff"] = dict(d, compared=f"{names[0]} vs {names[1]}")
+        diff = np.abs(zero_view[names[0]].astype(np.int16) - zero_view[names[1]].astype(np.int16)).max(axis=-1)
+        cv2.imwrite(str(out_dir / "zero_view_diff.png"), np.clip(diff * 10, 0, 255).astype(np.uint8))
+        LOGGER.info("0° 與 SHARP 的差異：%s", result["zero_view_diff"])
     (out_dir / "coverage_gsplat.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    LOGGER.info("gsplat 覆蓋率（alpha<0.5 的像素）：%s", {m: {k: v["low_alpha_px"] for k, v in r.items()} for m, r in result.items()})
+    LOGGER.info(
+        "gsplat 覆蓋率（alpha<0.5 的像素）：%s",
+        {m: {k: v["low_alpha_px"] for k, v in r.items()} for m, r in result.items() if m in methods},
+    )
     return result
 
 @dataclass
