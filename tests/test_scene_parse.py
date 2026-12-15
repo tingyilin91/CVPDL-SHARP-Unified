@@ -21,6 +21,14 @@ def test_parse_reply_with_code_fence_and_normalised_boxes():
     assert lay.edges["right"] == "a wall" and "wooden" in lay.background
 
 
+def test_parse_thinking_reply_with_repeated_json():
+    # Qwen3.5 thinking mode: reasoning, </think>, and the JSON answer emitted twice (seen on a real run).
+    one = '```json\n{"items": [{"label": "mug", "kind": "object", "shape": "cylinder", "upright": true, "box": [400, 300, 600, 700]}], "edges": {"left": "a {curly} wall"}, "background": "table"}\n```'
+    reply = "Thinking about {the cup}...\n</think>\n\n" + one + "\n</think>\n\n" + one
+    lay = parse_layout_json(reply, width=200, height=100)
+    assert [it.label for it in lay.items] == ["mug"] and lay.edges["left"] == "a {curly} wall"
+
+
 def test_sanity_check_large_object_becomes_surface_and_sky_far():
     lay = parse_layout_json(REPLY, width=200, height=100)
     masks = [np.zeros((100, 200), bool) for _ in lay.items]

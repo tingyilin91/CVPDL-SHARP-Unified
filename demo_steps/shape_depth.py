@@ -132,7 +132,7 @@ def fit_plane_ransac(
         raise ValueError("RANSAC found no plane")
     q = pts[best]
     c = q.mean(0)
-    n = np.linalg.svd(q - c)[2][-1]
+    n = np.linalg.svd(q - c, full_matrices=False)[2][-1]  # full U would be N x N
     d = -n @ c
     inl = np.abs(pts @ n + d) < thresh
     if n[2] > 0:  # face the camera, consistent sign

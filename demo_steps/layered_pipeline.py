@@ -28,7 +28,7 @@ from .models import (
     make_prefill,
     rembg_layout,
 )
-from .scene_parse import SceneLayout, layout_from_json, layout_to_json, sanity_check, union_mask
+from .scene_parse import SceneLayout, layout_from_json, layout_to_json, parse_layout_json, sanity_check, union_mask
 
 LOGGER = logging.getLogger(__name__)
 
@@ -59,9 +59,11 @@ def parse_scene(rgb_u8: np.ndarray, out_dir: Path, mcfg: DemoModelConfig, object
         return layout, masks
     if mcfg.parse == "vlm":
         parser = QwenLayoutParser(mcfg.vlm_model)
-        layout, raw = parser.parse(rgb_u8)
+        raw = parser.describe(rgb_u8)
         parser.unload()
-        (out_dir / "vlm_reply.txt").write_text(raw, encoding="utf-8")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "vlm_reply.txt").write_text(raw, encoding="utf-8")  # kept even if parsing fails
+        layout = parse_layout_json(raw, rgb_u8.shape[1], rgb_u8.shape[0])
         seg = Sam2Segmenter(mcfg.sam_model)
         masks = seg.segment(rgb_u8, [it.box for it in layout.items]) if layout.items else []
         seg.unload()

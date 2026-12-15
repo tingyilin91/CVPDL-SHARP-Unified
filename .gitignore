@@ -1,3 +1,38 @@
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# 虛擬環境
+.venv/
+venv/
+env/
+
+# 本機設定與密鑰
+.env
+.env.*
+!.env.example
+*.local
+
+# 推論／訓練產物
+outputs/
+runs/
+checkpoints/
+models/
+datasets/
+*.ply
+*.npz
+*.mp4
+*.webm
+*.gif
+
+# IDE 與 OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

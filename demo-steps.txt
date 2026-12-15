@@ -1,0 +1,2982 @@
+From 519c7a6db0182360b63f05089a777c4b3c7ee078 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 10:43:23 +0000
+Subject: [PATCH] Add SHARP_DEMO layered steps (bg-mode layered) with CPU tests
+
+- demo_steps/: numpy core for steps 2-8 (scene parse checks, ellipse/RANSAC shape depth,
+  far-field layer, gravity-axis +-12 deg path, rubber-sheet cut, reveal prediction,
+  whole-canvas FLUX completion with seam-based seed pick, back-layer depth lift)
+- model adapters: Qwen VLM, SAM 2.1, FLUX.1 Fill, LaMa prefill, GeoCalib, Depth Anything v2
+- run_unified_pipeline: --bg-mode layered|recursive, --preset demo, per-step ablation flags
+- eval: --target-angles (5/10/12 deg), --methods incl. demo
+- tests/: 30 CPU tests with fakes; RUN_DEMO.md
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .gitignore                     |   3 +
+ README.md                      |   9 ++
+ RUN_DEMO.md                    |  66 ++++++++
+ demo_steps/__init__.py         |  21 +++
+ demo_steps/camera_path.py      |  59 +++++++
+ demo_steps/canvas_inpaint.py   | 106 ++++++++++++
+ demo_steps/cli.py              |  90 +++++++++++
+ demo_steps/core.py             | 283 +++++++++++++++++++++++++++++++++
+ demo_steps/geometry.py         | 159 ++++++++++++++++++
+ demo_steps/layer_lift.py       | 196 +++++++++++++++++++++++
+ demo_steps/layered_pipeline.py | 171 ++++++++++++++++++++
+ demo_steps/models.py           | 235 +++++++++++++++++++++++++++
+ demo_steps/reveal.py           |  91 +++++++++++
+ demo_steps/rubber_sheet.py     |  76 +++++++++
+ demo_steps/scene_parse.py      | 131 +++++++++++++++
+ demo_steps/shape_depth.py      | 176 ++++++++++++++++++++
+ eval_wildrgbd_cvpdl.py         |  21 ++-
+ eval_wildrgbd_unified.py       | 126 ++++++++++-----
+ run_unified_pipeline.py        |  49 +++++-
+ tests/conftest.py              |   4 +
+ tests/test_camera_path.py      |  46 ++++++
+ tests/test_canvas_inpaint.py   |  49 ++++++
+ tests/test_core_smoke.py       | 101 ++++++++++++
+ tests/test_layer_lift.py       |  69 ++++++++
+ tests/test_reveal.py           |  38 +++++
+ tests/test_rubber_sheet.py     |  54 +++++++
+ tests/test_scene_parse.py      |  44 +++++
+ tests/test_shape_depth.py      | 108 +++++++++++++
+ 28 files changed, 2529 insertions(+), 52 deletions(-)
+ create mode 100644 .gitignore
+ create mode 100644 RUN_DEMO.md
+ create mode 100644 demo_steps/__init__.py
+ create mode 100644 demo_steps/camera_path.py
+ create mode 100644 demo_steps/canvas_inpaint.py
+ create mode 100644 demo_steps/cli.py
+ create mode 100644 demo_steps/core.py
+ create mode 100644 demo_steps/geometry.py
+ create mode 100644 demo_steps/layer_lift.py
+ create mode 100644 demo_steps/layered_pipeline.py
+ create mode 100644 demo_steps/models.py
+ create mode 100644 demo_steps/reveal.py
+ create mode 100644 demo_steps/rubber_sheet.py
+ create mode 100644 demo_steps/scene_parse.py
+ create mode 100644 demo_steps/shape_depth.py
+ create mode 100644 tests/conftest.py
+ create mode 100644 tests/test_camera_path.py
+ create mode 100644 tests/test_canvas_inpaint.py
+ create mode 100644 tests/test_core_smoke.py
+ create mode 100644 tests/test_layer_lift.py
+ create mode 100644 tests/test_reveal.py
+ create mode 100644 tests/test_rubber_sheet.py
+ create mode 100644 tests/test_scene_parse.py
+ create mode 100644 tests/test_shape_depth.py
+
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..75c6182
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,3 @@
++__pycache__/
++*.pyc
++.pytest_cache/
+diff --git a/README.md b/README.md
+index 6a99505..10911a8 100644
+--- a/README.md
++++ b/README.md
+@@ -36,6 +36,15 @@ flowchart LR
+ 
+ ---
+ 
++## SHARP_DEMO 分層補全（`--bg-mode layered`）
++
++`demo_steps/` 實作 demo 的 8 步：SHARP → Qwen3.5 + SAM 2.1 讀圖 → 依形狀修深度與遠景層 → 繞重力軸 ±12° → 切斷橡皮膜 → 預測露出區域 → FLUX.1 Fill 整張畫布（A 外擴、B 移除物件）→ 補出像素取後方深度直接合併。詳見 [RUN_DEMO.md](RUN_DEMO.md)。
++
++```bash
++python run_unified_pipeline.py --image photo.jpg --preset demo -o outputs/photo_demo
++python -m pytest tests -q   # CPU 單元測試
++```
++
+ ## 快速開始
+ 
+ ### 1. 環境安裝
+diff --git a/RUN_DEMO.md b/RUN_DEMO.md
+new file mode 100644
+index 0000000..7809243
+--- /dev/null
++++ b/RUN_DEMO.md
+@@ -0,0 +1,66 @@
++# SHARP_DEMO 步驟（`--bg-mode layered`）執行說明
++
++分支 `demo-steps` 把 demo 的 8 步加進統一 pipeline，現有 Stage 0–3 不變（預設仍是 `--bg-mode recursive`）。
++
++## 1. 套用
++```bash
++# 在 CVPDL-SHARP-Unified 的 clone 裡
++git fetch /path/to/demo-steps.bundle demo-steps:demo-steps && git checkout demo-steps
++# 或：git am demo-steps.patch
++```
++
++## 2. 額外安裝（只裝你要用的）
++```bash
++pip install pytest
++pip install "transformers>=4.57" accelerate            # Qwen3.5-4B（第 2 步）、Depth Anything v2
++pip install "git+https://github.com/facebookresearch/sam2.git"   # SAM 2.1（第 2 步）
++pip install "diffusers>=0.30" sentencepiece protobuf   # FLUX.1 Fill dev（第 7 步，需在 HF 同意授權並 huggingface-cli login）
++pip install simple-lama-inpainting                     # LaMa 打底（沒有就自動用 Telea）
++pip install "git+https://github.com/cvg/GeoCalib"      # 重力方向（沒有就退回相機 y 軸）
++```
++
++## 3. 先跑 CPU 測試（不需要 GPU、不需要模型）
++```bash
++python -m pytest tests -q
++```
++
++## 4. 單張圖片（demo 設定）
++```bash
++python run_unified_pipeline.py --image path/to/photo.jpg --preset demo -o outputs/photo_demo
++```
++`--preset demo` = `--no-fg --bg-mode layered --orbit-deg 12 --demo-yaw-range 12`（明確給的參數優先）。
++輸出在 `outputs/photo_demo/stage2_layered/`：
++- `scene_layout.json`、`scene_masks.npz`：第 2 步結果，可以手改後重跑（加 `--reparse` 才會重新讀圖）
++- `vlm_reply.txt`：Qwen 原始回答
++- `inpaint_A_outpaint.png`、`inpaint_B_object_removed.png`、`revealed_mask.png`、`object_mask.png`
++- `layered_report.json`：每步的數字（移動點數、切斷點數、露出像素、外擴寬度、種子分數、新增點數、標籤統計）
++
++## 5. 消融開關
++| 開關 | 關掉時 |
++|---|---|
++| `--parse rembg` | 第 2 步改用 rembg 單一前景 |
++| `--no-shape-depth` | 不修形狀深度 |
++| `--no-far-field` | 天空/遠山不推遠 |
++| `--orbit-axis camera` | 繞相機 y 軸（不用 GeoCalib） |
++| `--no-cut-rubber-sheet` | 不切橡皮膜 |
++| `--no-back-layer` / `--no-outpaint` | 不補物體背後 / 畫框外 |
++| `--flux-seeds 0` | 只跑一個種子 |
++| `--no-gen-color-fix`、`--no-depth-prior`、`--prefill telea` | 對應的小步驟 |
++| `--bg-mode recursive` | 改回補圖後重跑 SHARP（「重跑 SHARP vs 後方深度」消融） |
++| `--enable-fg` | 加上 Stage 1 物體背面補全（大角度選配） |
++
++## 6. WildRGB-D 評測（加小角度與 demo 欄）
++```bash
++python eval_wildrgbd_unified.py --scenes 10 --methods sharp,demo,unified \
++  --target-angles 5,10,12,15,30,45,60,90,120 --renderer gsplat -o outputs/eval_demo
++```
++- 小於 15° 的目標角度容許誤差是 30%（最少 1°），且不會選到輸入影格本身。
++- `results.json` 已有的場景會被跳過，加新方法時請換新的輸出資料夾。
++- 只比 demo 消融可用 `--methods sharp,demo` 搭配上面的開關，各開一個輸出資料夾。
++
++## 7. 還沒驗證的地方（雲端沒有 GPU）
++- CPU 測試涵蓋第 2–8 步的幾何與流程（假 SHARP / 假 VLM / 假 FLUX）；接 SHARP、gsplat 與真模型的程式只確認過能編譯。
++- 預設模型 ID `Qwen/Qwen3.5-4B` 照 demo 說明填的；若 HF 上名稱不同，用 `--vlm-model` 改。
++- GeoCalib 的回傳欄位依版本可能不同；讀不到時會記 warning 並退回相機 y 軸，不會中斷。
++- layered 模式不跑 Stage 3 gsplat 微調（demo 是直接合併）。
++- 長直線拉直（第 3 步的一部分）還沒做。
+diff --git a/demo_steps/__init__.py b/demo_steps/__init__.py
+new file mode 100644
+index 0000000..6ed10c9
+--- /dev/null
++++ b/demo_steps/__init__.py
+@@ -0,0 +1,21 @@
++"""SHARP_DEMO steps ported into the unified pipeline.
++
++Core geometry lives in numpy-only modules so it can be unit-tested without a GPU:
++  geometry      shared projection helpers (OpenCV camera: x right, y down, z forward)
++  scene_parse   step 2: VLM + SAM scene layout, JSON parsing, geometric sanity checks
++  shape_depth   step 3: ellipse / RANSAC-plane depth fix per surface + far-field layer
++  camera_path   step 4: pivot-centred horizontal arc about the gravity axis (fixed +-12 deg)
++  rubber_sheet  step 5: cut Gaussians stretched across depth discontinuities
++  reveal        step 6: predict revealed back-layer pixels and outpaint margins
++  canvas_inpaint step 7: whole-canvas completion (A outpaint / B object removed), seed pick
++  layer_lift    step 8: revealed pixels take the depth of the surface behind, 1 Gaussian/pixel
++Heavy models (Qwen, SAM 2.1, FLUX, GeoCalib, Depth Anything v2) sit behind small
++interfaces in `models.py`; `layered_pipeline.py` wires everything to SHARP's Gaussians3D.
++"""
++
++# Point-source tags shared with the existing pipeline (0=G0, 1=FG Stage 1, 2=BG recursive Stage 2)
++TAG_G0 = 0
++TAG_FG = 1
++TAG_BG_RECURSIVE = 2
++TAG_GENERATED = 3
++TAG_FAR_FIELD = 4
+diff --git a/demo_steps/camera_path.py b/demo_steps/camera_path.py
+new file mode 100644
+index 0000000..2984065
+--- /dev/null
++++ b/demo_steps/camera_path.py
+@@ -0,0 +1,59 @@
++"""Step 4: camera path — pivot on the subject, horizontal arc about the gravity axis, fixed +-12 deg.
++
++The source camera (identity pose) is rotated rigidly about the line through `pivot` along the
++gravity direction, so the subject stays at the same screen position and turns as a whole.
++With gravity = camera +y (OpenCV "down") and a pivot on the optical axis this equals the
++repo's existing `make_orbit_w2c(pivot, yaw)`.
++"""
++
++from __future__ import annotations
++
++import math
++
++import numpy as np
++
++CAMERA_DOWN = np.array([0.0, 1.0, 0.0])
++
++
++def axis_rotation(axis: np.ndarray, angle_deg: float) -> np.ndarray:
++    """Right-handed rotation about `axis` (Rodrigues)."""
++    k = np.asarray(axis, dtype=np.float64)
++    k = k / np.linalg.norm(k)
++    a = math.radians(angle_deg)
++    Kx = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
++    return np.eye(3) + math.sin(a) * Kx + (1 - math.cos(a)) * (Kx @ Kx)
++
++
++def orbit_w2c(pivot: np.ndarray, gravity_down: np.ndarray, yaw_deg: float) -> np.ndarray:
++    """4x4 OpenCV world-to-camera for the source camera orbited by `yaw_deg` about the gravity axis."""
++    p = np.asarray(pivot, dtype=np.float64)
++    R = axis_rotation(gravity_down, yaw_deg)
++    centre = p + R @ (-p)
++    r_c2w = R  # source camera orientation is identity
++    w2c = np.eye(4)
++    w2c[:3, :3] = r_c2w.T
++    w2c[:3, 3] = -(r_c2w.T @ centre)
++    return w2c
++
++
++def orbit_yaws(max_deg: float = 12.0, n: int = 6) -> list[float]:
++    """Symmetric yaws in [-max, max] without 0 (n is rounded up to even)."""
++    half = max(1, int(math.ceil(n / 2)))
++    pos = [max_deg * (i + 1) / half for i in range(half)]
++    return sorted([-y for y in pos] + pos)
++
++
++def orbit_poses(pivot: np.ndarray, gravity_down: np.ndarray, max_deg: float = 12.0, n: int = 6) -> list[tuple[float, np.ndarray]]:
++    return [(y, orbit_w2c(pivot, gravity_down, y)) for y in orbit_yaws(max_deg, n)]
++
++
++def gravity_or_default(g: np.ndarray | None) -> np.ndarray:
++    """Use an estimated gravity ('down' in camera coords) if given, else the camera's own +y axis."""
++    if g is None:
++        return CAMERA_DOWN.copy()
++    g = np.asarray(g, dtype=np.float64)
++    n = np.linalg.norm(g)
++    if not np.isfinite(n) or n < 1e-8:
++        return CAMERA_DOWN.copy()
++    g = g / n
++    return g if g[1] >= 0 else -g  # 'down' should point roughly along +y in OpenCV
+diff --git a/demo_steps/canvas_inpaint.py b/demo_steps/canvas_inpaint.py
+new file mode 100644
+index 0000000..7726ca2
+--- /dev/null
++++ b/demo_steps/canvas_inpaint.py
+@@ -0,0 +1,106 @@
++"""Step 7: whole-canvas background generation.
++
++FLUX.1 Fill dev completes the whole canvas at once in two versions:
++  A  outpaint: the photo extended beyond its frame (margins from step 6)
++  B  object removed: the background behind the objects
++Holes are pre-filled (LaMa when available, else Telea) so the diffusion VAE never sees a
++black void, the prompt comes from the VLM's background description, several seeds are run
++and the one whose seam colour/detail best matches the photo is kept.
++"""
++
++from __future__ import annotations
++
++from typing import Callable
++
++import numpy as np
++
++from .geometry import dilate
++
++Backend = Callable[[np.ndarray, np.ndarray, str, int], np.ndarray]  # (rgb, mask, prompt, seed) -> rgb
++Prefill = Callable[[np.ndarray, np.ndarray], np.ndarray]  # (rgb, mask) -> rgb
++
++
++def make_outpaint_canvas(rgb: np.ndarray, margins: dict[str, int]) -> tuple[np.ndarray, np.ndarray]:
++    """Pad the photo by the step-6 margins. Returns (canvas, mask of pixels to generate)."""
++    L, R, T, B = (int(margins.get(k, 0)) for k in ("left", "right", "top", "bottom"))
++    h, w = rgb.shape[:2]
++    canvas = np.zeros((h + T + B, w + L + R, 3), dtype=rgb.dtype)
++    canvas[T : T + h, L : L + w] = rgb
++    mask = np.ones(canvas.shape[:2], dtype=bool)
++    mask[T : T + h, L : L + w] = False
++    return canvas, mask
++
++
++def _bands(mask: np.ndarray, band: int) -> tuple[np.ndarray, np.ndarray]:
++    inner = mask & dilate(~mask, band)
++    outer = ~mask & dilate(mask, band)
++    return inner, outer
++
++
++def _grad_energy(img: np.ndarray, sel: np.ndarray) -> float:
++    g = img.astype(np.float64).mean(-1)
++    gx = np.zeros_like(g)
++    gy = np.zeros_like(g)
++    gx[:, 1:] = np.abs(np.diff(g, axis=1))
++    gy[1:] = np.abs(np.diff(g, axis=0))
++    e = (gx + gy)[sel]
++    return float(e.mean()) if e.size else 0.0
++
++
++def seam_score(candidate: np.ndarray, reference: np.ndarray, mask: np.ndarray, band: int = 6) -> float:
++    """Lower is better: colour mean/std gap and detail gap between the generated rim and the photo rim."""
++    inner, outer = _bands(mask.astype(bool), band)
++    if not inner.any() or not outer.any():
++        return 0.0
++    ci = candidate[inner].astype(np.float64)
++    ro = reference[outer].astype(np.float64)
++    col = np.abs(ci.mean(0) - ro.mean(0)).sum() + 0.5 * np.abs(ci.std(0) - ro.std(0)).sum()
++    det = abs(_grad_energy(candidate, inner) - _grad_energy(reference, outer))
++    return float(col + det)
++
++
++def match_color_stats(candidate: np.ndarray, reference: np.ndarray, mask: np.ndarray, band: int = 8) -> np.ndarray:
++    """Colour fix: shift the generated region's per-channel mean to the photo rim around it.
++
++    Only the mean moves (a thin rim's spread would flatten real texture).
++    """
++    m = mask.astype(bool)
++    _, outer = _bands(m, band)
++    if not m.any() or not outer.any():
++        return candidate.copy()
++    out = candidate.astype(np.float64)
++    delta = reference[outer].astype(np.float64).mean(0) - out[m].mean(0)
++    out[m] += delta
++    return np.clip(np.round(out), 0, 255).astype(candidate.dtype)
++
++
++class CanvasCompleter:
++    def __init__(
++        self,
++        backend: Backend,
++        seeds: tuple[int, ...] = (0, 1),
++        prefill: Prefill | None = None,
++        color_fix: bool = False,
++        band: int = 6,
++    ):
++        self.backend = backend
++        self.seeds = tuple(seeds)
++        self.prefill = prefill
++        self.color_fix = color_fix
++        self.band = band
++
++    def complete(self, rgb: np.ndarray, mask: np.ndarray, prompt: str) -> tuple[np.ndarray, dict]:
++        m = mask.astype(bool)
++        base = self.prefill(rgb, m) if self.prefill is not None else rgb
++        best, best_score, scores = None, np.inf, {}
++        for seed in self.seeds:
++            out = np.asarray(self.backend(base, m, prompt, seed)).copy()
++            out[~m] = rgb[~m]  # known pixels stay exactly the photo
++            if self.color_fix:
++                out = match_color_stats(out, rgb, m, band=self.band)
++                out[~m] = rgb[~m]
++            sc = seam_score(out, rgb, m, band=self.band)
++            scores[int(seed)] = sc
++            if sc < best_score:
++                best, best_score, chosen = out, sc, int(seed)
++        return best, dict(chosen_seed=chosen, seam_scores=scores, prompt=prompt)
+diff --git a/demo_steps/cli.py b/demo_steps/cli.py
+new file mode 100644
+index 0000000..5f1e73b
+--- /dev/null
++++ b/demo_steps/cli.py
+@@ -0,0 +1,90 @@
++"""Shared click options for the demo steps (used by run_unified_pipeline.py and eval_wildrgbd_unified.py)."""
++
++from __future__ import annotations
++
++import functools
++
++import click
++
++from .core import LayeredConfig
++from .layered_pipeline import DemoModelConfig
++
++_OPTS = [
++    click.option("--bg-mode", type=click.Choice(["recursive", "layered"]), default="recursive", show_default=True,
++                 help="recursive: 現有 Stage 2（補圖後重跑 SHARP）；layered: demo 第 2-8 步（補出像素取後方深度）"),
++    click.option("--preset", type=click.Choice(["none", "demo"]), default="none", show_default=True,
++                 help="demo = --no-fg --bg-mode layered --orbit-deg 12 --demo-yaw-range 12（明確給的參數優先）"),
++    click.option("--parse", "parse_mode", type=click.Choice(["vlm", "rembg"]), default="vlm", show_default=True, help="第 2 步：Qwen+SAM 或 rembg 單一前景"),
++    click.option("--vlm-model", type=str, default="Qwen/Qwen3.5-4B", show_default=True),
++    click.option("--sam-model", type=str, default="facebook/sam2.1-hiera-large", show_default=True),
++    click.option("--reparse", is_flag=True, help="忽略 scene_layout.json 快取重新讀圖"),
++    click.option("--shape-depth/--no-shape-depth", default=True, show_default=True, help="第 3 步：依形狀修深度"),
++    click.option("--far-field/--no-far-field", default=True, show_default=True, help="第 3 步：天空/遠山推到遠處"),
++    click.option("--far-factor", type=float, default=8.0, show_default=True),
++    click.option("--orbit-axis", type=click.Choice(["gravity", "camera"]), default="gravity", show_default=True, help="第 4 步：繞 GeoCalib 重力軸或相機 y 軸"),
++    click.option("--orbit-deg", type=float, default=12.0, show_default=True, help="第 4 步：固定轉角 ±deg"),
++    click.option("--cut-rubber-sheet/--no-cut-rubber-sheet", default=True, show_default=True, help="第 5 步"),
++    click.option("--back-layer/--no-back-layer", default=True, show_default=True, help="第 6-8 步：物體背後（B 版）"),
++    click.option("--outpaint/--no-outpaint", default=True, show_default=True, help="第 6-8 步：畫框外（A 版）"),
++    click.option("--flux-seeds", type=str, default="0,1", show_default=True, help="第 7 步：亂數種子，依接縫挑最好的"),
++    click.option("--flux-model", type=str, default="black-forest-labs/FLUX.1-Fill-dev", show_default=True),
++    click.option("--flux-steps", type=int, default=28, show_default=True),
++    click.option("--flux-guidance", type=float, default=30.0, show_default=True),
++    click.option("--prefill", type=click.Choice(["lama", "telea"]), default="lama", show_default=True),
++    click.option("--gen-color-fix/--no-gen-color-fix", default=True, show_default=True, help="生成區顏色對齊周圍照片"),
++    click.option("--depth-prior/--no-depth-prior", default=True, show_default=True, help="Depth Anything v2 決定畫框外深度形狀"),
++]
++
++DEMO_KEYS = [
++    "bg_mode", "preset", "parse_mode", "vlm_model", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
++    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "flux_seeds", "flux_model", "flux_steps",
++    "flux_guidance", "prefill", "gen_color_fix", "depth_prior",
++]
++
++
++def demo_options(fn):
++    for opt in reversed(_OPTS):
++        fn = opt(fn)
++    return fn
++
++
++def pop_demo_kwargs(kwargs: dict) -> dict:
++    return {k: kwargs.pop(k) for k in DEMO_KEYS if k in kwargs}
++
++
++def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
++    cfg = LayeredConfig(
++        shape_depth=d["shape_depth"],
++        far_field=d["far_field"],
++        far_factor=d["far_factor"],
++        orbit_deg=d["orbit_deg"],
++        cut_rubber_sheet=d["cut_rubber_sheet"],
++        back_layer=d["back_layer"],
++        outpaint=d["outpaint"],
++        seeds=tuple(int(s) for s in str(d["flux_seeds"]).split(",") if s.strip()),
++        gen_color_fix=d["gen_color_fix"],
++    )
++    mcfg = DemoModelConfig(
++        parse=d["parse_mode"],
++        vlm_model=d["vlm_model"],
++        sam_model=d["sam_model"],
++        flux_model=d["flux_model"],
++        flux_steps=d["flux_steps"],
++        flux_guidance=d["flux_guidance"],
++        prefill=d["prefill"],
++        gravity="geocalib" if d["orbit_axis"] == "gravity" else "camera",
++        depth_prior=d["depth_prior"],
++    )
++    return cfg, mcfg
++
++
++def apply_preset(ctx: click.Context, kwargs: dict) -> dict:
++    """--preset demo fills defaults the user did not set explicitly."""
++    if kwargs.get("preset") != "demo":
++        return kwargs
++    src = click.core.ParameterSource
++    defaults = dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0)
++    for k, v in defaults.items():
++        if k in kwargs and ctx.get_parameter_source(k) in (src.DEFAULT, None):
++            kwargs[k] = v
++    return kwargs
+diff --git a/demo_steps/core.py b/demo_steps/core.py
+new file mode 100644
+index 0000000..887183e
+--- /dev/null
++++ b/demo_steps/core.py
+@@ -0,0 +1,283 @@
++"""Steps 3-8 on plain numpy arrays (no GPU, no SHARP import) so the whole flow is testable.
++
++`layered_pipeline.py` converts SHARP's Gaussians3D to/from these arrays.
++"""
++
++from __future__ import annotations
++
++import time
++from dataclasses import asdict, dataclass, field
++from typing import Callable
++
++import numpy as np
++
++from . import TAG_FAR_FIELD, TAG_G0, TAG_GENERATED
++from .camera_path import gravity_or_default, orbit_poses
++from .canvas_inpaint import CanvasCompleter, make_outpaint_canvas
++from .geometry import dilate, front_surface_ids, intrinsics, mask_boundary_points, project, zbuffer_depth
++from .layer_lift import extrapolate_canvas_depth, fill_back_depth, lift_pixels
++from .reveal import back_layer_reveal, footprint_radius_px, outpaint_margins
++from .rubber_sheet import cut_rubber_sheet, orbit_baseline
++from .scene_parse import SceneLayout
++from .shape_depth import (
++    choose_normal,
++    disc_normal_candidates,
++    ellipse_conic,
++    fit_ellipse,
++    fit_plane_ransac,
++    plane_offset_for_normal,
++    push_to_far,
++    snap_to_plane_along_rays,
++)
++
++
++@dataclass
++class LayeredConfig:
++    shape_depth: bool = True
++    far_field: bool = True
++    far_factor: float = 8.0  # far depth = far_factor * 95th-percentile depth of the rest
++    max_rel_change: float = 0.3  # per-point depth change allowed when snapping to a shape
++    front_tol: float = 0.06
++    orbit_deg: float = 12.0
++    orbit_samples: int = 6
++    cut_rubber_sheet: bool = True
++    rubber_window: int = 3
++    rubber_cap_px: float = 2.0
++    min_shift_px: float = 1.0
++    back_layer: bool = True
++    outpaint: bool = True
++    outpaint_pad: int = 8
++    obj_dilate: int = 4
++    seeds: tuple[int, ...] = (0, 1)
++    gen_color_fix: bool = True
++    gen_scale_mult: float = 0.6
++    dedup_ratio: float = 0.03  # of median scene depth (James's 3% dedup)
++
++
++@dataclass
++class SceneArrays:
++    means: np.ndarray
++    scales: np.ndarray
++    quats: np.ndarray
++    colors: np.ndarray  # linear RGB
++    opacities: np.ndarray
++    f_px: float
++    width: int
++    height: int
++
++    @property
++    def K(self) -> np.ndarray:
++        return intrinsics(self.f_px, self.width, self.height)
++
++
++@dataclass
++class LayeredResult:
++    scene: SceneArrays
++    tags: np.ndarray
++    report: dict
++    images: dict = field(default_factory=dict)  # debug images / masks
++
++
++DedupFn = Callable[[np.ndarray, np.ndarray, float], np.ndarray]  # (existing, cand, min_dist) -> keep mask
++PriorFn = Callable[[np.ndarray], np.ndarray]  # rgb canvas -> relative inverse depth (same HxW)
++
++
++def grid_dedup(existing: np.ndarray, cand: np.ndarray, min_dist: float) -> np.ndarray:
++    """Approximate dedup without scipy: drop candidates sharing a min_dist voxel (or neighbour) with existing points."""
++    if min_dist <= 0 or len(existing) == 0 or len(cand) == 0:
++        return np.ones(len(cand), dtype=bool)
++    cell = min_dist
++    e = np.floor(existing / cell).astype(np.int64)
++    c = np.floor(cand / cell).astype(np.int64)
++    off = e.min(0) - 2
++    e -= off
++    c -= off
++    span = int(max(e.max(), c.max(initial=0))) + 3
++
++    def key(a):
++        return (a[:, 0] * span + a[:, 1]) * span + a[:, 2]
++
++    ek = np.unique(key(e))
++    hit = np.zeros(len(cand), dtype=bool)
++    for dx in (-1, 0, 1):
++        for dy in (-1, 0, 1):
++            for dz in (-1, 0, 1):
++                hit |= np.isin(key(c + np.array([dx, dy, dz])), ek)
++    return ~hit
++
++
++def _fix_shapes(scene: SceneArrays, layout: SceneLayout, masks: list[np.ndarray], gravity: np.ndarray, tags: np.ndarray, cfg: LayeredConfig, rep: dict):
++    K, W, H = scene.K, scene.width, scene.height
++    rep["shape_fix"] = []
++    for it, m in zip(layout.items, masks):
++        if it.kind == "far":
++            continue
++        ids = front_surface_ids(scene.means, K, W, H, m, tol=cfg.front_tol)
++        ids = ids[tags[ids] == TAG_G0]
++        if len(ids) < 50:
++            continue
++        pts = scene.means[ids]
++        entry = dict(label=it.label, shape=it.shape, n=int(len(ids)))
++        if it.shape == "disc":
++            outline = mask_boundary_points(m)
++            if len(outline) < 12:
++                continue
++            cands = disc_normal_candidates(ellipse_conic(fit_ellipse(outline)), K)
++            g = gravity / np.linalg.norm(gravity)
++            n = min(cands, key=lambda c: abs(c @ g)) if it.upright else max(cands, key=lambda c: abs(c @ g))
++            d = plane_offset_for_normal(pts, n)
++            new, scl, ratio = snap_to_plane_along_rays(pts, scene.scales[ids], n, d, cfg.max_rel_change)
++            scene.means[ids], scene.scales[ids] = new, scl
++            entry.update(method="ellipse", moved=int((ratio != 1.0).sum()))
++        elif it.shape in ("plane", "box") or it.kind == "surface":
++            thresh = 0.02 * float(np.median(pts[:, 2]))
++            remaining = np.arange(len(ids))
++            moved = 0
++            for _ in range(3 if it.shape == "box" else 1):  # a box shows up to 3 faces
++                if len(remaining) < 50:
++                    break
++                try:
++                    n, d, inl = fit_plane_ransac(pts[remaining], thresh=thresh, iters=200, seed=0, min_inlier_frac=0.2)
++                except ValueError:
++                    break
++                band = remaining[np.abs(pts[remaining] @ n + d) < 3 * thresh]
++                sel = ids[band]
++                new, scl, ratio = snap_to_plane_along_rays(scene.means[sel], scene.scales[sel], n, d, cfg.max_rel_change)
++                scene.means[sel], scene.scales[sel] = new, scl
++                moved += int((ratio != 1.0).sum())
++                remaining = remaining[~inl]
++            entry.update(method="ransac_plane", moved=moved)
++        else:
++            entry.update(method="none")
++        rep["shape_fix"].append(entry)
++
++
++def _far_field(scene: SceneArrays, layout: SceneLayout, masks: list[np.ndarray], tags: np.ndarray, rep: dict, cfg: LayeredConfig) -> float | None:
++    far = np.zeros((scene.height, scene.width), dtype=bool)
++    for it, m in zip(layout.items, masks):
++        if it.kind == "far":
++            far |= m
++    if not far.any():
++        return None
++    uv, z = project(scene.means, scene.K)
++    u = np.round(uv[:, 0]).astype(np.int64)
++    v = np.round(uv[:, 1]).astype(np.int64)
++    inb = (z > 1e-6) & (u >= 0) & (u < scene.width) & (v >= 0) & (v < scene.height)
++    ids = np.nonzero(inb)[0]
++    sel = ids[far[v[ids], u[ids]] & (tags[ids] == TAG_G0)]
++    rest = np.setdiff1d(np.nonzero(z > 1e-6)[0], sel)
++    if len(sel) == 0 or len(rest) == 0:
++        return None
++    far_depth = cfg.far_factor * float(np.percentile(z[rest], 95))
++    scene.means[sel], scene.scales[sel] = push_to_far(scene.means[sel], scene.scales[sel], far_depth)
++    tags[sel] = TAG_FAR_FIELD
++    rep["far_field"] = dict(n=int(len(sel)), depth=far_depth)
++    return far_depth
++
++
++def _append(scene: SceneArrays, tags: np.ndarray, g: dict, tag: np.ndarray | int):
++    scene.means = np.r_[scene.means, g["means"]]
++    scene.scales = np.r_[scene.scales, g["scales"]]
++    scene.quats = np.r_[scene.quats, g["quats"]]
++    scene.colors = np.r_[scene.colors, g["colors"]]
++    scene.opacities = np.r_[scene.opacities, g["opacities"]]
++    t = np.full(len(g["means"]), tag, dtype=np.int64) if np.isscalar(tag) else np.asarray(tag, dtype=np.int64)
++    return np.r_[tags, t]
++
++
++def _subset(g: dict, keep: np.ndarray) -> dict:
++    return {k: v[keep] for k, v in g.items()}
++
++
++def run_layered_core(
++    scene: SceneArrays,
++    rgb_u8: np.ndarray,
++    layout: SceneLayout,
++    masks: list[np.ndarray],
++    completer: CanvasCompleter | None,
++    pivot: np.ndarray,
++    gravity: np.ndarray | None = None,
++    cfg: LayeredConfig | None = None,
++    tags: np.ndarray | None = None,
++    prior_fn: PriorFn | None = None,
++    dedup_fn: DedupFn | None = None,
++) -> LayeredResult:
++    cfg = cfg or LayeredConfig()
++    dedup_fn = dedup_fn or grid_dedup
++    t0 = time.time()
++    W, H, K = scene.width, scene.height, scene.K
++    tags = np.zeros(len(scene.means), dtype=np.int64) if tags is None else np.asarray(tags, dtype=np.int64).copy()
++    g = gravity_or_default(gravity)
++    rep: dict = dict(config=asdict(cfg), gravity=g.tolist(), pivot=np.asarray(pivot).tolist())
++    images: dict = {}
++
++    # Step 3: shape-based depth fix + far-field layer
++    far_depth = _far_field(scene, layout, masks, tags, rep, cfg) if cfg.far_field else None
++    if cfg.shape_depth:
++        _fix_shapes(scene, layout, masks, g, tags, cfg, rep)
++
++    # Step 4: camera path
++    poses = [w for _, w in orbit_poses(pivot, g, cfg.orbit_deg, cfg.orbit_samples)]
++    rep["orbit_yaws"] = [y for y, _ in orbit_poses(pivot, g, cfg.orbit_deg, cfg.orbit_samples)]
++
++    # Step 5: cut rubber sheet (never on the far field or Stage-1 foreground)
++    if cfg.cut_rubber_sheet:
++        base = orbit_baseline(np.asarray(pivot), cfg.orbit_deg)
++        new_m, new_s, cut = cut_rubber_sheet(
++            scene.means, scene.scales, K, W, H, base, cfg.rubber_window, cfg.min_shift_px, cfg.rubber_cap_px, eligible=tags == TAG_G0
++        )
++        scene.means, scene.scales = new_m, new_s
++        rep["rubber_sheet"] = dict(baseline=base, n_cut=int(len(cut)))
++
++    # Step 6: what the path reveals
++    near = tags != TAG_FAR_FIELD
++    depth_front = zbuffer_depth(scene.means[near], K, W, H)
++    depth_full = fill_back_depth(depth_front, ~np.isfinite(depth_front))
++    obj = np.zeros((H, W), dtype=bool)
++    for it, m in zip(layout.items, masks):
++        if it.kind == "object":
++            obj |= m
++    obj = dilate(obj, cfg.obj_dilate) if obj.any() else obj
++    back_depth = fill_back_depth(depth_full, obj, rel_eps=0.02) if obj.any() else depth_full
++    radius = footprint_radius_px(scene.means, scene.scales, scene.f_px)
++    revealed = np.zeros((H, W), dtype=bool)
++    if cfg.back_layer and obj.any():
++        revealed = back_layer_reveal(scene.means, radius, back_depth, obj, K, W, H, poses)
++    margins = dict(left=0, right=0, top=0, bottom=0)
++    if cfg.outpaint:
++        edge = np.r_[depth_full[:, :4].ravel(), depth_full[:, -4:].ravel(), depth_full[:4].ravel(), depth_full[-4:].ravel()]
++        edge = edge[np.isfinite(edge)]
++        margins = outpaint_margins(K, W, H, poses, float(np.median(edge)), pad=cfg.outpaint_pad)
++    rep.update(revealed_px=int(revealed.sum()), object_px=int(obj.sum()), margins=margins)
++    images.update(object_mask=obj, revealed_mask=revealed)
++
++    # Steps 7-8: generate background, lift with back-layer depth, merge
++    med_depth = float(np.median(scene.means[near, 2][scene.means[near, 2] > 0]))
++    min_dist = cfg.dedup_ratio * med_depth
++    prompt = layout.background or "the background scene, photorealistic, matching lighting"
++    n_before = len(scene.means)
++    if completer is not None and revealed.any():
++        img_b, info_b = completer.complete(rgb_u8, obj, prompt)
++        images["inpaint_B_object_removed"] = img_b
++        gb = lift_pixels(img_b, back_depth, revealed, K, scale_mult=cfg.gen_scale_mult)
++        keep = dedup_fn(scene.means, gb["means"], min_dist)
++        tags = _append(scene, tags, _subset(gb, keep), TAG_GENERATED)
++        rep["layer_B"] = dict(info_b, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()))
++    if completer is not None and any(margins.values()):
++        canvas, cmask = make_outpaint_canvas(rgb_u8, margins)
++        edges = "; ".join(f"{k}: {v}" for k, v in layout.edges.items() if v)
++        img_a, info_a = completer.complete(canvas, cmask, prompt + (f". Beyond the frame: {edges}" if edges else ""))
++        images["inpaint_A_outpaint"] = img_a
++        prior = prior_fn(img_a) if prior_fn is not None else None
++        depth_all = zbuffer_depth(scene.means[: n_before], K, W, H)  # includes the far field
++        depth_all = fill_back_depth(depth_all, ~np.isfinite(depth_all))
++        cdepth, Kc = extrapolate_canvas_depth(depth_all, margins, K, prior_inv_depth=prior)
++        ga = lift_pixels(img_a, cdepth, cmask, Kc, scale_mult=cfg.gen_scale_mult)
++        keep = dedup_fn(scene.means, ga["means"], min_dist)
++        ga = _subset(ga, keep)
++        tag_a = np.where((far_depth is not None) & (ga["means"][:, 2] >= 0.9 * (far_depth or np.inf)), TAG_FAR_FIELD, TAG_GENERATED)
++        tags = _append(scene, tags, ga, tag_a)
++        rep["layer_A"] = dict(info_a, n_lifted=int(keep.sum()), canvas_hw=list(canvas.shape[:2]))
++    rep["n_added"] = int(len(scene.means) - n_before)
++    rep["seconds"] = round(time.time() - t0, 2)
++    return LayeredResult(scene=scene, tags=tags, report=rep, images=images)
+diff --git a/demo_steps/geometry.py b/demo_steps/geometry.py
+new file mode 100644
+index 0000000..695a4a8
+--- /dev/null
++++ b/demo_steps/geometry.py
+@@ -0,0 +1,159 @@
++"""Projection helpers (numpy). Camera convention matches the repo: OpenCV, source camera at origin."""
++
++from __future__ import annotations
++
++import numpy as np
++
++
++def intrinsics(f_px: float, width: int, height: int) -> np.ndarray:
++    """3x3 pinhole K with the repo's principal point convention ((W-1)/2, (H-1)/2)."""
++    return np.array(
++        [[f_px, 0.0, (width - 1) / 2.0], [0.0, f_px, (height - 1) / 2.0], [0.0, 0.0, 1.0]],
++        dtype=np.float64,
++    )
++
++
++def project(xyz: np.ndarray, K: np.ndarray, w2c: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
++    """Project world points. Returns (uv (N,2) float, z (N,) camera depth)."""
++    p = np.asarray(xyz, dtype=np.float64)
++    if w2c is not None:
++        p = p @ w2c[:3, :3].T + w2c[:3, 3]
++    z = p[:, 2]
++    zs = np.where(np.abs(z) < 1e-12, 1e-12, z)
++    u = K[0, 0] * p[:, 0] / zs + K[0, 2]
++    v = K[1, 1] * p[:, 1] / zs + K[1, 2]
++    return np.stack([u, v], axis=1), z
++
++
++def pixel_rays(uv: np.ndarray, K: np.ndarray) -> np.ndarray:
++    """Unit-z rays (x/z, y/z, 1) through pixel coordinates."""
++    uv = np.asarray(uv, dtype=np.float64)
++    x = (uv[:, 0] - K[0, 2]) / K[0, 0]
++    y = (uv[:, 1] - K[1, 2]) / K[1, 1]
++    return np.stack([x, y, np.ones_like(x)], axis=1)
++
++
++def unproject(uv: np.ndarray, depth: np.ndarray, K: np.ndarray) -> np.ndarray:
++    """Pixel + z-depth -> source-camera 3D points."""
++    return pixel_rays(uv, K) * np.asarray(depth, dtype=np.float64)[:, None]
++
++
++def pixel_grid(height: int, width: int) -> np.ndarray:
++    """(H*W, 2) pixel centres in row-major order."""
++    v, u = np.mgrid[0:height, 0:width]
++    return np.stack([u.ravel(), v.ravel()], axis=1).astype(np.float64)
++
++
++def zbuffer_depth(
++    xyz: np.ndarray,
++    K: np.ndarray,
++    width: int,
++    height: int,
++    w2c: np.ndarray | None = None,
++    radius_px: np.ndarray | None = None,
++    return_index: bool = False,
++):
++    """Nearest-depth map from point centres (inf where empty).
++
++    radius_px (N,) optionally splats each point as a square of that integer radius (clipped to 3).
++    With return_index, also returns the winning point index per pixel (-1 where empty).
++    """
++    uv, z = project(xyz, K, w2c)
++    ok = z > 1e-6
++    u = np.round(uv[:, 0]).astype(np.int64)
++    v = np.round(uv[:, 1]).astype(np.int64)
++    ids = np.arange(len(z))
++    r = np.zeros(len(z), dtype=np.int64) if radius_px is None else np.clip(np.round(radius_px), 0, 3).astype(np.int64)
++
++    pix_list, pid_list = [], []
++    for dy in range(-3, 4):
++        for dx in range(-3, 4):
++            sel = ok & (r >= max(abs(dx), abs(dy)))
++            if not sel.any():
++                continue
++            uu, vv = u[sel] + dx, v[sel] + dy
++            inb = (uu >= 0) & (uu < width) & (vv >= 0) & (vv < height)
++            pix_list.append(vv[inb] * width + uu[inb])
++            pid_list.append(ids[sel][inb])
++
++    depth = np.full(height * width, np.inf)
++    index = np.full(height * width, -1, dtype=np.int64)
++    if pix_list:
++        pix = np.concatenate(pix_list)
++        pid = np.concatenate(pid_list)
++        np.minimum.at(depth, pix, z[pid])
++        if return_index:
++            win = z[pid] <= depth[pix]
++            index[pix[win]] = pid[win]
++    depth = depth.reshape(height, width)
++    if return_index:
++        return depth, index.reshape(height, width)
++    return depth
++
++
++def shift_bool(mask: np.ndarray, dy: int, dx: int) -> np.ndarray:
++    """Shift a 2D array without wrap-around (zeros / False fill)."""
++    out = np.zeros_like(mask)
++    h, w = mask.shape[:2]
++    ys, yd = (slice(0, h - dy), slice(dy, h)) if dy >= 0 else (slice(-dy, h), slice(0, h + dy))
++    xs, xd = (slice(0, w - dx), slice(dx, w)) if dx >= 0 else (slice(-dx, w), slice(0, w + dx))
++    out[yd, xd] = mask[ys, xs]
++    return out
++
++
++def dilate(mask: np.ndarray, radius: int) -> np.ndarray:
++    """Square binary dilation by `radius` px (numpy only)."""
++    m = mask.astype(bool)
++    if radius <= 0:
++        return m.copy()
++    out = m.copy()
++    for _ in range(radius):  # separable: grow by 1 px in 8-neighbourhood per pass
++        grown = out.copy()
++        for dy in (-1, 0, 1):
++            for dx in (-1, 0, 1):
++                if dy or dx:
++                    grown |= shift_bool(out, dy, dx)
++        out = grown
++    return out
++
++
++def erode(mask: np.ndarray, radius: int) -> np.ndarray:
++    return ~dilate(~mask.astype(bool), radius)
++
++
++def local_min_max(depth: np.ndarray, radius: int) -> tuple[np.ndarray, np.ndarray]:
++    """Square-window min and max of a float map, ignoring inf (empty) pixels."""
++    h, w = depth.shape
++    finite = np.isfinite(depth)
++    lo = np.where(finite, depth, np.inf)
++    hi = np.where(finite, depth, -np.inf)
++    pad_lo = np.pad(lo, radius, constant_values=np.inf)
++    pad_hi = np.pad(hi, radius, constant_values=-np.inf)
++    out_lo = np.full((h, w), np.inf)
++    out_hi = np.full((h, w), -np.inf)
++    for dy in range(2 * radius + 1):
++        for dx in range(2 * radius + 1):
++            out_lo = np.minimum(out_lo, pad_lo[dy : dy + h, dx : dx + w])
++            out_hi = np.maximum(out_hi, pad_hi[dy : dy + h, dx : dx + w])
++    return out_lo, out_hi
++
++
++def mask_boundary_points(mask: np.ndarray) -> np.ndarray:
++    """(N,2) uv of mask pixels that touch a non-mask 4-neighbour."""
++    m = mask.astype(bool)
++    inner = m & shift_bool(m, 1, 0) & shift_bool(m, -1, 0) & shift_bool(m, 0, 1) & shift_bool(m, 0, -1)
++    v, u = np.nonzero(m & ~inner)
++    return np.stack([u, v], axis=1).astype(np.float64)
++
++
++def front_surface_ids(xyz: np.ndarray, K: np.ndarray, width: int, height: int, mask: np.ndarray, tol: float = 0.06) -> np.ndarray:
++    """Indices of points that project inside `mask` and lie within `tol` (relative) of the per-pixel front depth."""
++    depth = zbuffer_depth(xyz, K, width, height)
++    uv, z = project(xyz, K)
++    u = np.round(uv[:, 0]).astype(np.int64)
++    v = np.round(uv[:, 1]).astype(np.int64)
++    inb = (z > 1e-6) & (u >= 0) & (u < width) & (v >= 0) & (v < height)
++    ids = np.nonzero(inb)[0]
++    uu, vv = u[ids], v[ids]
++    keep = mask[vv, uu] & (z[ids] <= depth[vv, uu] * (1.0 + tol))
++    return ids[keep]
+diff --git a/demo_steps/layer_lift.py b/demo_steps/layer_lift.py
+new file mode 100644
+index 0000000..2fe03b3
+--- /dev/null
++++ b/demo_steps/layer_lift.py
+@@ -0,0 +1,196 @@
++"""Step 8: lift revealed / generated pixels into Gaussians.
++
++Generated content takes the depth of the surface behind it and is never nearer than that
++surface; each pixel becomes one Gaussian sized to its pixel footprint, merged directly with
++SHARP's points (no second SHARP pass, no second scale/focal alignment).
++"""
++
++from __future__ import annotations
++
++import numpy as np
++
++from .geometry import pixel_grid, pixel_rays, unproject
++from .shape_depth import fit_plane_ransac
++
++
++def srgb_to_linear(x: np.ndarray) -> np.ndarray:
++    x = np.clip(np.asarray(x, dtype=np.float64), 0.0, 1.0)
++    return np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
++
++
++def _interp_lines(depth: np.ndarray, hole: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
++    """Linear interpolation across each row between the nearest known pixels on both sides."""
++    out = np.full(depth.shape, np.nan)
++    known = ~hole & np.isfinite(depth)
++    idx = np.arange(depth.shape[1])
++    for r in range(depth.shape[0]):
++        k = np.nonzero(known[r])[0]
++        h = np.nonzero(hole[r])[0]
++        if len(k) < 2 or len(h) == 0:
++            continue
++        inside = (h > k[0]) & (h < k[-1])  # both sides exist
++        hh = h[inside]
++        out[r, hh] = np.interp(idx[hh], k, depth[r, k])
++    return out, known
++
++
++def _nearest_fill(values: np.ndarray, miss: np.ndarray) -> np.ndarray:
++    """Fill `miss` pixels from known ones: nearest along the row, then along the column for empty rows. O(HW)."""
++    v = np.where(miss | ~np.isfinite(values), np.nan, values).astype(np.float64)
++    known = ~np.isnan(v)
++    idx = np.arange(v.shape[1])
++    for r in range(v.shape[0]):
++        k = np.nonzero(known[r])[0]
++        if len(k):
++            row = v[r]
++            near = k[np.clip(np.searchsorted(k, idx), 0, len(k) - 1)]
++            near_l = k[np.clip(np.searchsorted(k, idx) - 1, 0, len(k) - 1)]
++            pick = np.where(np.abs(near - idx) <= np.abs(near_l - idx), near, near_l)
++            v[r] = np.where(np.isnan(row), row[pick], row)
++    col_known = ~np.isnan(v)
++    if (~col_known).any():
++        jdx = np.arange(v.shape[0])
++        for c in range(v.shape[1]):
++            k = np.nonzero(col_known[:, c])[0]
++            if len(k):
++                v[:, c] = np.interp(jdx, k, v[k, c])
++    if np.isnan(v).any():
++        v[np.isnan(v)] = np.nanmedian(values[np.isfinite(values)]) if np.isfinite(values).any() else 1.0
++    return v[miss]
++
++
++def fill_back_depth(depth: np.ndarray, hole: np.ndarray, rel_eps: float = 0.0) -> np.ndarray:
++    """Depth of the surface *behind* `hole` (e.g. an object mask), from the surrounding background.
++
++    Row and column interpolations are averaged; a pixel only one of them reaches takes that one,
++    pixels neither reaches take the nearest finite fill. The result is never nearer than the
++    current (foreground) depth there, times (1 + rel_eps).
++    """
++    hole = hole.astype(bool)
++    rows, _ = _interp_lines(depth, hole)
++    cols, _ = _interp_lines(depth.T, hole.T)
++    cols = cols.T
++    stack = np.stack([rows, cols])
++    cnt = np.isfinite(stack).sum(0)
++    fill = np.where(cnt > 0, np.nansum(stack, axis=0) / np.maximum(cnt, 1), np.nan)
++    out = depth.astype(np.float64).copy()
++    got = hole & np.isfinite(fill)
++    out[got] = fill[got]
++    miss = hole & ~got
++    if miss.any():
++        out[miss] = _nearest_fill(out, miss)
++    fg = np.where(np.isfinite(depth), depth, 0.0)
++    out[hole] = np.maximum(out[hole], fg[hole] * (1.0 + rel_eps))
++    return out
++
++
++def enforce_behind(gen_depth: np.ndarray, behind_depth: np.ndarray) -> np.ndarray:
++    """Generated content is never nearer than the surface behind it."""
++    return np.maximum(gen_depth, behind_depth)
++
++
++def lift_pixels(
++    rgb_u8: np.ndarray, depth: np.ndarray, mask: np.ndarray, K: np.ndarray, scale_mult: float = 0.6, opacity: float = 0.95
++) -> dict[str, np.ndarray]:
++    """One isotropic Gaussian per masked pixel on that pixel's ray (colours in linear RGB, quats wxyz)."""
++    vs, us = np.nonzero(mask & np.isfinite(depth) & (depth > 0))
++    uv = np.stack([us, vs], 1).astype(np.float64)
++    z = depth[vs, us].astype(np.float64)
++    means = unproject(uv, z, K)
++    s = scale_mult * z / float(K[0, 0])
++    n = len(z)
++    quats = np.zeros((n, 4))
++    quats[:, 0] = 1.0
++    return dict(
++        means=means,
++        scales=np.repeat(s[:, None], 3, axis=1),
++        quats=quats,
++        colors=srgb_to_linear(rgb_u8[vs, us].astype(np.float64) / 255.0),
++        opacities=np.full(n, opacity),
++        uv=uv,
++    )
++
++
++def _side_of(canvas_shape, margins, height, width):
++    """Label each canvas pixel by the source side it extends ('in' for inside)."""
++    hc, wc = canvas_shape
++    v, u = np.mgrid[0:hc, 0:wc]
++    su = u - margins["left"]
++    sv = v - margins["top"]
++    over = np.stack([-su, su - (width - 1), -sv, sv - (height - 1)])  # left,right,top,bottom
++    side = np.argmax(over, axis=0)
++    inside = (over <= 0).all(axis=0)
++    return np.where(inside, -1, side), su, sv
++
++
++def extrapolate_canvas_depth(
++    depth: np.ndarray,
++    margins: dict[str, int],
++    K: np.ndarray,
++    band: int = 8,
++    prior_inv_depth: np.ndarray | None = None,
++    seed: int = 0,
++) -> tuple[np.ndarray, np.ndarray]:
++    """Depth for an outpaint canvas: source depth inside, extrapolated outside.
++
++    Outside pixels use (a) the Depth-Anything-style prior if given, affinely aligned in inverse
++    depth to SHARP on each edge band, or else (b) a RANSAC plane fitted to that edge band.
++    Falls back to the nearest edge depth. Returns (canvas_depth, canvas_K).
++    """
++    h, w = depth.shape
++    L, R, T, B = (int(margins.get(k, 0)) for k in ("left", "right", "top", "bottom"))
++    hc, wc = h + T + B, w + L + R
++    Kc = K.copy()
++    Kc[0, 2] += L
++    Kc[1, 2] += T
++    canvas = np.full((hc, wc), np.nan)
++    canvas[T : T + h, L : L + w] = depth
++    side, su, sv = _side_of((hc, wc), dict(left=L, top=T), h, w)
++    bands = [
++        (slice(None), slice(0, band)),
++        (slice(None), slice(w - band, w)),
++        (slice(0, band), slice(None)),
++        (slice(h - band, h), slice(None)),
++    ]
++    grid = pixel_grid(h, w).reshape(h, w, 2)
++    for s, (rs, cs) in enumerate(bands):
++        sel = side == s
++        if not sel.any():
++            continue
++        bz = depth[rs, cs]
++        buv = grid[rs, cs]
++        ok = np.isfinite(bz) & (bz > 0)
++        vals = None
++        if prior_inv_depth is not None:
++            pr = prior_inv_depth[T : T + h, L : L + w][rs, cs]
++            okp = ok & np.isfinite(pr)
++            if okp.sum() >= 8:
++                A = np.stack([pr[okp], np.ones(okp.sum())], 1)
++                a, b = np.linalg.lstsq(A, 1.0 / bz[okp], rcond=None)[0]
++                inv = a * prior_inv_depth[sel] + b
++                vals = np.where(inv > 1e-9, 1.0 / np.maximum(inv, 1e-9), np.nan)
++        if vals is None and ok.sum() >= 8:
++            pts = unproject(buv[ok], bz[ok], K)
++            try:
++                n, d, _ = fit_plane_ransac(pts, thresh=0.01 * float(np.median(bz[ok])), iters=200, seed=seed)
++                cv_, cu_ = np.nonzero(sel)
++                rays = pixel_rays(np.stack([cu_, cv_], 1).astype(np.float64), Kc)
++                with np.errstate(divide="ignore", invalid="ignore"):
++                    zz = -d / (rays @ n)
++                vals = np.where(np.isfinite(zz) & (zz > 0), zz, np.nan)
++            except ValueError:
++                vals = None
++        if vals is not None:
++            canvas[sel] = vals
++    # fallback: nearest edge depth (clamped source coordinates)
++    bad = np.isnan(canvas)
++    if bad.any():
++        cu = np.clip(su[bad], 0, w - 1)
++        cv = np.clip(sv[bad], 0, h - 1)
++        canvas[bad] = depth[cv, cu]
++    # guard against plane fold-over: outside pixels stay at least half as deep as the nearest edge pixel
++    out = side >= 0
++    cu = np.clip(su[out], 0, w - 1)
++    cv = np.clip(sv[out], 0, h - 1)
++    canvas[out] = np.maximum(canvas[out], 0.5 * depth[cv, cu])
++    return canvas, Kc
+diff --git a/demo_steps/layered_pipeline.py b/demo_steps/layered_pipeline.py
+new file mode 100644
+index 0000000..a27f4a4
+--- /dev/null
++++ b/demo_steps/layered_pipeline.py
+@@ -0,0 +1,171 @@
++"""`--bg-mode layered`: the SHARP_DEMO steps 2-8 on SHARP's Gaussians3D.
++
++Stage 0 (SHARP) and optional Stage 1 (Zero123++ object back completion) run before this.
++Generated points are tagged 3, far-field points 4 (0=G0, 1=FG, 2=recursive BG).
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import time
++from dataclasses import dataclass, field
++from pathlib import Path
++
++import numpy as np
++import torch
++
++from . import TAG_G0
++from .canvas_inpaint import CanvasCompleter
++from .core import LayeredConfig, SceneArrays, run_layered_core
++from .layer_lift import srgb_to_linear
++from .models import (
++    DepthAnythingPrior,
++    FluxCanvasBackend,
++    GeoCalibEstimator,
++    QwenLayoutParser,
++    Sam2Segmenter,
++    make_prefill,
++    rembg_layout,
++)
++from .scene_parse import SceneLayout, layout_from_json, layout_to_json, sanity_check, union_mask
++
++LOGGER = logging.getLogger(__name__)
++
++
++@dataclass
++class DemoModelConfig:
++    parse: str = "vlm"  # vlm | rembg
++    vlm_model: str = "Qwen/Qwen3.5-4B"
++    sam_model: str = "facebook/sam2.1-hiera-large"
++    flux_model: str = "black-forest-labs/FLUX.1-Fill-dev"
++    flux_steps: int = 28
++    flux_guidance: float = 30.0
++    prefill: str = "lama"  # lama | telea
++    gravity: str = "geocalib"  # geocalib | camera
++    depth_prior: bool = True
++    depth_prior_model: str = "depth-anything/Depth-Anything-V2-Small-hf"
++    extra: dict = field(default_factory=dict)
++
++
++def parse_scene(rgb_u8: np.ndarray, out_dir: Path, mcfg: DemoModelConfig, object_mask: np.ndarray | None = None, reparse: bool = False):
++    """Step 2 with a cache: out_dir/scene_layout.json + scene_masks.npz (hand-editable)."""
++    lay_p, mask_p = out_dir / "scene_layout.json", out_dir / "scene_masks.npz"
++    if lay_p.exists() and mask_p.exists() and not reparse:
++        layout = layout_from_json(lay_p.read_text(encoding="utf-8"))
++        npz = np.load(mask_p)
++        masks = [npz[f"m{i}"] for i in range(len(layout.items))]
++        LOGGER.info("[Step 2] 使用快取的場景標註: %s", lay_p)
++        return layout, masks
++    if mcfg.parse == "vlm":
++        parser = QwenLayoutParser(mcfg.vlm_model)
++        layout, raw = parser.parse(rgb_u8)
++        parser.unload()
++        (out_dir / "vlm_reply.txt").write_text(raw, encoding="utf-8")
++        seg = Sam2Segmenter(mcfg.sam_model)
++        masks = seg.segment(rgb_u8, [it.box for it in layout.items]) if layout.items else []
++        seg.unload()
++    else:
++        layout, masks = rembg_layout(rgb_u8, object_mask)
++    layout, masks = sanity_check(layout, masks)
++    out_dir.mkdir(parents=True, exist_ok=True)
++    lay_p.write_text(layout_to_json(layout), encoding="utf-8")
++    np.savez_compressed(mask_p, **{f"m{i}": m for i, m in enumerate(masks)})
++    return layout, masks
++
++
++def _to_arrays(g, f_px: float, width: int, height: int, color_space: str) -> SceneArrays:
++    from cvpdl_utils import linear_to_srgb, squeeze_gs  # noqa: F401  (repo helper)
++
++    m, s, q, c, o = (t.detach().float().cpu().numpy().astype(np.float64) for t in squeeze_gs(g))
++    if color_space != "linearRGB":
++        c = srgb_to_linear(c)
++    return SceneArrays(m, s, q, c, o, float(f_px), int(width), int(height))
++
++
++def _from_arrays(template, sc: SceneArrays, color_space: str, device):
++    from cvpdl_utils import linear_to_srgb, rebuild_gs
++
++    def t(a):
++        return torch.from_numpy(np.ascontiguousarray(a)).float().to(device)
++
++    colors = t(sc.colors)
++    if color_space != "linearRGB":
++        colors = linear_to_srgb(colors)
++    return rebuild_gs(template, t(sc.means), t(sc.scales), t(sc.quats), colors, t(sc.opacities))
++
++
++def run_layered_completion(
++    g_in,
++    meta,
++    rgb0: np.ndarray,
++    output_dir: Path,
++    cfg: LayeredConfig,
++    mcfg: DemoModelConfig,
++    base_tags: torch.Tensor | None = None,
++    object_mask_np: np.ndarray | None = None,
++    pivot_override: torch.Tensor | None = None,
++    reparse: bool = False,
++):
++    """Returns (g_final, tags (torch long), pivot (torch), report)."""
++    from run_multiview_pipeline import _estimate_scene_pivot
++    from cvpdl_utils import deduplicate_points
++
++    import cv2
++
++    device = g_in.mean_vectors.device
++    output_dir.mkdir(parents=True, exist_ok=True)
++    W, H = meta.resolution_px
++    f_px = float(meta.focal_length_px)
++    if rgb0.shape[:2] != (H, W):
++        rgb0 = cv2.resize(rgb0, (W, H), interpolation=cv2.INTER_AREA)
++    t0 = time.time()
++
++    # Step 2
++    layout, masks = parse_scene(rgb0, output_dir, mcfg, object_mask=object_mask_np, reparse=reparse)
++    LOGGER.info("[Step 2] %d 個標籤: %s", len(layout.items), [(i.label, i.kind, i.shape) for i in layout.items])
++
++    # Gravity (extras)
++    gravity = None
++    if mcfg.gravity == "geocalib":
++        est = GeoCalibEstimator()
++        gravity, f_geo = est.estimate(rgb0)
++        est.unload()
++        LOGGER.info("[GeoCalib] gravity=%s f=%s (EXIF/meta f=%.1f)", gravity, f_geo, f_px)
++
++    # Step 4 pivot: on the subject
++    obj = union_mask(masks, layout, "object", (H, W))
++    if pivot_override is not None:
++        pivot = pivot_override.to(device).float()
++    else:
++        pivot = _estimate_scene_pivot(g_in, f_px, W, H, object_mask_np=obj if obj.any() else None)
++
++    sc = _to_arrays(g_in, f_px, W, H, meta.color_space)
++    tags = np.zeros(len(sc.means), dtype=np.int64) if base_tags is None else base_tags.detach().cpu().numpy().astype(np.int64)
++
++    flux = FluxCanvasBackend(mcfg.flux_model, mcfg.flux_steps, mcfg.flux_guidance)
++    completer = CanvasCompleter(backend=flux, seeds=cfg.seeds, prefill=make_prefill(mcfg.prefill), color_fix=cfg.gen_color_fix)
++    prior = DepthAnythingPrior(mcfg.depth_prior_model) if mcfg.depth_prior else None
++
++    def dedup_fn(existing, cand, min_dist):
++        keep = deduplicate_points(torch.from_numpy(existing).float(), torch.from_numpy(cand).float(), min_dist)
++        return keep.cpu().numpy()
++
++    res = run_layered_core(
++        sc, rgb0, layout, masks, completer, pivot.detach().cpu().numpy().astype(np.float64), gravity, cfg, tags, prior_fn=prior, dedup_fn=dedup_fn
++    )
++    flux.unload()
++    if prior is not None:
++        prior.unload()
++
++    for name, img in res.images.items():
++        arr = img.astype(np.uint8) * 255 if img.dtype == bool else img
++        if arr.ndim == 3:
++            arr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
++        cv2.imwrite(str(output_dir / f"{name}.png"), arr)
++
++    g_final = _from_arrays(g_in, res.scene, meta.color_space, device)
++    report = dict(res.report, layout=json.loads(layout_to_json(layout)), seconds_total=round(time.time() - t0, 2))
++    report["tag_counts"] = {int(k): int(v) for k, v in zip(*np.unique(res.tags, return_counts=True))}
++    (output_dir / "layered_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False, default=float), encoding="utf-8")
++    return g_final, torch.from_numpy(res.tags).to(device), pivot, report
+diff --git a/demo_steps/models.py b/demo_steps/models.py
+new file mode 100644
+index 0000000..347e0a5
+--- /dev/null
++++ b/demo_steps/models.py
+@@ -0,0 +1,235 @@
++"""Adapters for the heavy models used by the SHARP_DEMO steps.
++
++Each adapter loads lazily and can be unloaded so a 16 GB GPU only holds one model at a time.
++None of these run in CI: unit tests use fakes with the same call signatures.
++  QwenLayoutParser   step 2  Qwen3.5-4B (any transformers image-text-to-text chat model)
++  Sam2Segmenter      step 2  SAM 2.1 box prompts (package `sam2`)
++  FluxCanvasBackend  step 7  FLUX.1 Fill dev (diffusers FluxFillPipeline, CPU offload)
++  make_prefill       step 7  LaMa (simple-lama-inpainting) prefill, Telea fallback
++  GeoCalibEstimator  extras  gravity + focal (package `geocalib`)
++  DepthAnythingPrior extras  Depth Anything v2 relative inverse depth for the outpaint region
++"""
++
++from __future__ import annotations
++
++import gc
++import logging
++
++import numpy as np
++
++from .scene_parse import PROMPT, SceneItem, SceneLayout, parse_layout_json
++
++LOGGER = logging.getLogger(__name__)
++
++
++def _free_cuda():
++    gc.collect()
++    try:
++        import torch
++
++        if torch.cuda.is_available():
++            torch.cuda.empty_cache()
++    except ImportError:
++        pass
++
++
++class QwenLayoutParser:
++    def __init__(self, model_id: str = "Qwen/Qwen3.5-4B", max_new_tokens: int = 1024):
++        self.model_id = model_id
++        self.max_new_tokens = max_new_tokens
++        self.model = self.processor = None
++
++    def _load(self):
++        import torch
++        from transformers import AutoModelForImageTextToText, AutoProcessor
++
++        self.processor = AutoProcessor.from_pretrained(self.model_id)
++        self.model = AutoModelForImageTextToText.from_pretrained(
++            self.model_id, torch_dtype=torch.bfloat16, device_map="cuda" if torch.cuda.is_available() else None
++        ).eval()
++
++    def describe(self, rgb_u8: np.ndarray) -> str:
++        import torch
++        from PIL import Image
++
++        if self.model is None:
++            self._load()
++        msgs = [{"role": "user", "content": [{"type": "image", "image": Image.fromarray(rgb_u8)}, {"type": "text", "text": PROMPT}]}]
++        inputs = self.processor.apply_chat_template(
++            msgs, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
++        ).to(self.model.device)
++        with torch.no_grad():
++            out = self.model.generate(**inputs, max_new_tokens=self.max_new_tokens, do_sample=False)
++        return self.processor.batch_decode(out[:, inputs["input_ids"].shape[1] :], skip_special_tokens=True)[0]
++
++    def parse(self, rgb_u8: np.ndarray) -> tuple[SceneLayout, str]:
++        text = self.describe(rgb_u8)
++        h, w = rgb_u8.shape[:2]
++        return parse_layout_json(text, w, h), text
++
++    def unload(self):
++        self.model = self.processor = None
++        _free_cuda()
++
++
++class Sam2Segmenter:
++    def __init__(self, model_id: str = "facebook/sam2.1-hiera-large"):
++        self.model_id = model_id
++        self.predictor = None
++
++    def segment(self, rgb_u8: np.ndarray, boxes: list[tuple[float, float, float, float]]) -> list[np.ndarray]:
++        import torch
++        from sam2.sam2_image_predictor import SAM2ImagePredictor
++
++        if self.predictor is None:
++            self.predictor = SAM2ImagePredictor.from_pretrained(self.model_id)
++        out = []
++        with torch.inference_mode():
++            self.predictor.set_image(rgb_u8)
++            for b in boxes:
++                masks, scores, _ = self.predictor.predict(box=np.asarray(b, dtype=np.float32), multimask_output=False)
++                out.append(np.asarray(masks[0]) > 0.5)
++        return out
++
++    def unload(self):
++        self.predictor = None
++        _free_cuda()
++
++
++def rembg_layout(rgb_u8: np.ndarray, object_mask: np.ndarray | None = None) -> tuple[SceneLayout, list[np.ndarray]]:
++    """Fallback (`--parse rembg`): one foreground object from rembg or a given mask, rest is background surface."""
++    if object_mask is None:
++        from fg_side_completion import extract_rembg_mask
++
++        object_mask = extract_rembg_mask(rgb_u8)
++    m = np.asarray(object_mask, dtype=bool)
++    if m.shape != rgb_u8.shape[:2]:
++        import cv2
++
++        m = cv2.resize(m.astype(np.uint8), (rgb_u8.shape[1], rgb_u8.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
++    vs, us = np.nonzero(m)
++    box = (float(us.min()), float(vs.min()), float(us.max() + 1), float(vs.max() + 1)) if len(us) else (0, 0, 1, 1)
++    layout = SceneLayout(items=[SceneItem("object", "object", "organic", True, box)], edges={}, background="")
++    return layout, [m]
++
++
++class FluxCanvasBackend:
++    """(rgb, mask, prompt, seed) -> rgb with FLUX.1 Fill dev on the whole canvas."""
++
++    def __init__(self, model_id: str = "black-forest-labs/FLUX.1-Fill-dev", steps: int = 28, guidance: float = 30.0, max_side: int = 1024):
++        self.model_id, self.steps, self.guidance, self.max_side = model_id, steps, guidance, max_side
++        self.pipe = None
++
++    def __call__(self, rgb_u8: np.ndarray, mask: np.ndarray, prompt: str, seed: int) -> np.ndarray:
++        import torch
++        from diffusers import FluxFillPipeline
++        from PIL import Image
++
++        if self.pipe is None:
++            self.pipe = FluxFillPipeline.from_pretrained(self.model_id, torch_dtype=torch.bfloat16)
++            self.pipe.enable_model_cpu_offload()
++        h, w = rgb_u8.shape[:2]
++        s = min(1.0, self.max_side / max(w, h))
++        nw, nh = max(16, int(round(w * s / 16)) * 16), max(16, int(round(h * s / 16)) * 16)
++        img = Image.fromarray(rgb_u8).resize((nw, nh), Image.LANCZOS)
++        m = Image.fromarray((mask.astype(np.uint8) * 255)).resize((nw, nh), Image.NEAREST)
++        out = self.pipe(
++            prompt=prompt,
++            image=img,
++            mask_image=m,
++            height=nh,
++            width=nw,
++            guidance_scale=self.guidance,
++            num_inference_steps=self.steps,
++            generator=torch.Generator(device="cpu").manual_seed(int(seed)),
++        ).images[0]
++        return np.array(out.resize((w, h), Image.LANCZOS))
++
++    def unload(self):
++        self.pipe = None
++        _free_cuda()
++
++
++def make_prefill(kind: str = "lama"):
++    """Return (rgb, mask) -> rgb. 'lama' uses simple-lama-inpainting if installed, else Telea."""
++    import cv2
++
++    lama = None
++    if kind == "lama":
++        try:
++            from simple_lama_inpainting import SimpleLama
++
++            lama = SimpleLama()
++        except Exception as e:  # noqa: BLE001
++            LOGGER.warning("LaMa 不可用（%s），改用 Telea 打底。", e)
++
++    def prefill(rgb_u8: np.ndarray, mask: np.ndarray) -> np.ndarray:
++        m = mask.astype(np.uint8) * 255
++        if lama is not None:
++            from PIL import Image
++
++            out = np.array(lama(Image.fromarray(rgb_u8), Image.fromarray(m)))[: rgb_u8.shape[0], : rgb_u8.shape[1]]
++            return np.where(mask[..., None], out, rgb_u8).astype(np.uint8)
++        return cv2.inpaint(rgb_u8, m, inpaintRadius=7, flags=cv2.INPAINT_TELEA)
++
++    return prefill
++
++
++class GeoCalibEstimator:
++    """Gravity ('down' in OpenCV camera coords) and focal length from GeoCalib.
++
++    GeoCalib's API may differ between versions; on any failure this returns (None, None) and the
++    pipeline falls back to the camera's own y axis and the EXIF focal length.
++    """
++
++    def __init__(self, weights: str = "pinhole"):
++        self.weights = weights
++        self.model = None
++
++    def estimate(self, rgb_u8: np.ndarray) -> tuple[np.ndarray | None, float | None]:
++        try:
++            import torch
++            from geocalib import GeoCalib
++
++            dev = "cuda" if torch.cuda.is_available() else "cpu"
++            if self.model is None:
++                self.model = GeoCalib(weights=self.weights).to(dev)
++            img = torch.from_numpy(rgb_u8).permute(2, 0, 1).float().div(255.0).to(dev)
++            res = self.model.calibrate(img)
++            grav = res["gravity"]
++            vec = getattr(grav, "vec3d", None)
++            g = None if vec is None else np.asarray(vec.detach().cpu()).reshape(-1)[:3]
++            cam = res.get("camera")
++            f = getattr(cam, "f", None)
++            f = None if f is None else float(np.asarray(f.detach().cpu()).reshape(-1)[0])
++            return g, f
++        except Exception as e:  # noqa: BLE001
++            LOGGER.warning("GeoCalib 失敗（%s），改用相機 y 軸與 EXIF 焦距。", e)
++            return None, None
++
++    def unload(self):
++        self.model = None
++        _free_cuda()
++
++
++class DepthAnythingPrior:
++    """Relative inverse depth (disparity-like) from Depth Anything v2, same HxW as the input."""
++
++    def __init__(self, model_id: str = "depth-anything/Depth-Anything-V2-Small-hf"):
++        self.model_id = model_id
++        self.pipe = None
++
++    def __call__(self, rgb_u8: np.ndarray) -> np.ndarray:
++        import torch
++        from PIL import Image
++        from transformers import pipeline
++
++        if self.pipe is None:
++            self.pipe = pipeline("depth-estimation", model=self.model_id, device=0 if torch.cuda.is_available() else -1)
++        out = self.pipe(Image.fromarray(rgb_u8))["predicted_depth"]
++        pred = torch.nn.functional.interpolate(out.reshape(1, 1, *out.shape[-2:]).float(), size=rgb_u8.shape[:2], mode="bilinear", align_corners=False)
++        return pred[0, 0].cpu().numpy().astype(np.float64)
++
++    def unload(self):
++        self.pipe = None
++        _free_cuda()
+diff --git a/demo_steps/reveal.py b/demo_steps/reveal.py
+new file mode 100644
+index 0000000..a85ccf0
+--- /dev/null
++++ b/demo_steps/reveal.py
+@@ -0,0 +1,91 @@
++"""Step 6: predict what the camera path reveals.
++
++- outpaint margins: how far beyond each frame edge the novel views see (from parallax)
++- back-layer reveal: which source pixels of the "object removed" background layer become
++  visible somewhere along the path (renders the real scene, so diagonal and vertical
++  reveals are caught too, not just horizontal jumps)
++"""
++
++from __future__ import annotations
++
++import numpy as np
++
++from .geometry import pixel_grid, pixel_rays, project, unproject, zbuffer_depth
++
++
++def _border_pixels(width: int, height: int) -> np.ndarray:
++    u = np.arange(width, dtype=np.float64)
++    v = np.arange(height, dtype=np.float64)
++    return np.concatenate(
++        [
++            np.stack([u, np.zeros_like(u)], 1),
++            np.stack([u, np.full_like(u, height - 1)], 1),
++            np.stack([np.zeros_like(v), v], 1),
++            np.stack([np.full_like(v, width - 1), v], 1),
++        ]
++    )
++
++
++def outpaint_margins(
++    K: np.ndarray, width: int, height: int, poses_w2c: list[np.ndarray], border_depth: float, pad: int = 0
++) -> dict[str, int]:
++    """Pixels needed beyond each source edge so every novel view's frame is covered.
++
++    Each novel border ray is intersected with the fronto-parallel plane z = border_depth
++    (source frame) and projected back into the source image.
++    """
++    need = dict(left=0.0, right=0.0, top=0.0, bottom=0.0)
++    border = _border_pixels(width, height)
++    rays_cam = pixel_rays(border, K)
++    for w2c in poses_w2c:
++        R, t = w2c[:3, :3], w2c[:3, 3]
++        c = -R.T @ t
++        dirs = rays_cam @ R  # world directions (R^T r)
++        ok = np.abs(dirs[:, 2]) > 1e-9
++        s = (border_depth - c[2]) / np.where(ok, dirs[:, 2], 1.0)
++        pts = c + dirs * s[:, None]
++        uv, _ = project(pts[ok & (s > 0)], K)
++        need["left"] = max(need["left"], -uv[:, 0].min())
++        need["right"] = max(need["right"], uv[:, 0].max() - (width - 1))
++        need["top"] = max(need["top"], -uv[:, 1].min())
++        need["bottom"] = max(need["bottom"], uv[:, 1].max() - (height - 1))
++    return {k: int(np.ceil(max(0.0, val) - 1e-9)) + (pad if val > 1e-9 else 0) for k, val in need.items()}
++
++
++def back_layer_reveal(
++    front_xyz: np.ndarray,
++    front_radius_px: np.ndarray | None,
++    back_depth: np.ndarray,
++    candidate_mask: np.ndarray,
++    K: np.ndarray,
++    width: int,
++    height: int,
++    poses_w2c: list[np.ndarray],
++    rel_eps: float = 0.02,
++) -> np.ndarray:
++    """Source-pixel mask of back-layer points (candidates at `back_depth`) that some pose sees.
++
++    A back point is seen when it lands inside the novel frame and nothing in the current scene
++    is nearer there (by more than rel_eps), including where the scene has a hole.
++    """
++    vs, us = np.nonzero(candidate_mask & np.isfinite(back_depth))
++    revealed = np.zeros((height, width), dtype=bool)
++    if len(us) == 0:
++        return revealed
++    uv_src = np.stack([us, vs], 1).astype(np.float64)
++    back_xyz = unproject(uv_src, back_depth[vs, us], K)
++    for w2c in poses_w2c:
++        front = zbuffer_depth(front_xyz, K, width, height, w2c=w2c, radius_px=front_radius_px)
++        uv, z = project(back_xyz, K, w2c)
++        u = np.round(uv[:, 0]).astype(np.int64)
++        v = np.round(uv[:, 1]).astype(np.int64)
++        inb = (z > 1e-6) & (u >= 0) & (u < width) & (v >= 0) & (v < height)
++        seen = np.zeros(len(z), dtype=bool)
++        seen[inb] = z[inb] <= front[v[inb], u[inb]] * (1.0 + rel_eps)
++        revealed[vs[seen], us[seen]] = True
++    return revealed
++
++
++def footprint_radius_px(xyz: np.ndarray, scales: np.ndarray, f_px: float) -> np.ndarray:
++    """Projected radius of each Gaussian in the source view (for z-buffer splatting)."""
++    return f_px * np.asarray(scales).max(axis=1) / np.maximum(np.asarray(xyz)[:, 2], 1e-6)
+diff --git a/demo_steps/rubber_sheet.py b/demo_steps/rubber_sheet.py
+new file mode 100644
+index 0000000..8e89bba
+--- /dev/null
++++ b/demo_steps/rubber_sheet.py
+@@ -0,0 +1,76 @@
++"""Step 5: cut the rubber sheet.
++
++SHARP stretches Gaussians across depth discontinuities, joining foreground and background.
++Where the parallax between neighbouring depths exceeds `min_shift_px` along the camera path,
++Gaussians lying between the near and far side are snapped (along their ray) to the near side
++and their size is capped, so the real hole opens up and can be filled later.
++"""
++
++from __future__ import annotations
++
++import math
++
++import numpy as np
++
++from .geometry import local_min_max, project, zbuffer_depth
++
++
++def parallax_px(z_near: float | np.ndarray, z_far: float | np.ndarray, f_px: float, baseline: float):
++    """Relative image motion between two depths for a camera translation of `baseline`."""
++    return f_px * baseline * np.abs(1.0 / np.asarray(z_near) - 1.0 / np.asarray(z_far))
++
++
++def orbit_baseline(pivot: np.ndarray, max_deg: float) -> float:
++    """Camera-centre travel at the end of a +-max_deg arc around `pivot` (source camera at origin)."""
++    return 2.0 * float(np.linalg.norm(pivot)) * math.sin(math.radians(max_deg) / 2.0)
++
++
++def cut_rubber_sheet(
++    xyz: np.ndarray,
++    scales: np.ndarray,
++    K: np.ndarray,
++    width: int,
++    height: int,
++    baseline: float,
++    window: int = 3,
++    min_shift_px: float = 1.0,
++    cap_px: float = 2.0,
++    rel_margin: float = 0.05,
++    eligible: np.ndarray | None = None,
++) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
++    """Returns (new_xyz, new_scales, cut_ids). `eligible` (N,) bool limits which points may move."""
++    xyz = np.asarray(xyz, dtype=np.float64)
++    scales = np.asarray(scales, dtype=np.float64)
++    f = float(K[0, 0])
++    depth = zbuffer_depth(xyz, K, width, height)
++    lo, hi = local_min_max(depth, window)
++    with np.errstate(invalid="ignore", divide="ignore"):
++        disc = np.isfinite(lo) & np.isfinite(hi) & (parallax_px(lo, hi, f, baseline) > min_shift_px)
++
++    uv, z = project(xyz, K)
++    u = np.round(uv[:, 0]).astype(np.int64)
++    v = np.round(uv[:, 1]).astype(np.int64)
++    inb = (z > 1e-6) & (u >= 0) & (u < width) & (v >= 0) & (v < height)
++    if eligible is not None:
++        inb &= eligible
++    ids = np.nonzero(inb)[0]
++    uu, vv, zz = u[ids], v[ids], z[ids]
++    at_edge = disc[vv, uu]
++    zlo, zhi = lo[vv, uu], hi[vv, uu]
++    not_far_side = zz < zhi * (1.0 - rel_margin)
++    bridge = at_edge & (zz > zlo * (1.0 + rel_margin)) & not_far_side
++    near_side = at_edge & not_far_side  # near-side + bridges get their size capped
++
++    new_xyz, new_scales = xyz.copy(), scales.copy()
++    b_ids = ids[bridge]
++    ratio = zlo[bridge] / zz[bridge]
++    new_xyz[b_ids] *= ratio[:, None]
++    new_scales[b_ids] *= ratio[:, None]
++
++    c_ids = ids[near_side]
++    limit = cap_px * new_xyz[c_ids, 2] / f
++    smax = new_scales[c_ids].max(axis=1)
++    shrink = np.minimum(1.0, limit / np.maximum(smax, 1e-12))
++    new_scales[c_ids] *= shrink[:, None]
++    changed = np.union1d(b_ids, c_ids[shrink < 1.0])
++    return new_xyz, new_scales, changed
+diff --git a/demo_steps/scene_parse.py b/demo_steps/scene_parse.py
+new file mode 100644
+index 0000000..de22680
+--- /dev/null
++++ b/demo_steps/scene_parse.py
+@@ -0,0 +1,131 @@
++"""Step 2: understand the picture first.
++
++A VLM (Qwen3.5-4B by default) lists objects vs background surfaces, each object's shape
++(disc / box / cylinder / organic / plane), whether it stands upright, and what lies beyond each
++frame edge. SAM 2.1 cuts masks from its boxes. Every label then passes geometric checks.
++The result is saved as scene_layout.json (+ masks.npz) so it can be cached or hand-edited.
++"""
++
++from __future__ import annotations
++
++import json
++import re
++from dataclasses import asdict, dataclass, field
++
++import numpy as np
++
++SHAPES = ("disc", "box", "cylinder", "organic", "plane")
++KINDS = ("object", "surface", "far")
++FAR_KEYWORDS = ("sky", "cloud", "star", "mountain", "horizon", "distant", "skyline", "sea", "ocean")
++
++PROMPT = """You are analysing one photo for 3D reconstruction. Reply with JSON only:
++{"items": [{"label": str, "kind": "object" | "surface" | "far", "shape": "disc" | "box" | "cylinder" | "organic" | "plane",
++            "upright": bool, "box": [x0, y0, x1, y1]}],
++ "edges": {"left": str, "right": str, "top": str, "bottom": str},
++ "background": str}
++Rules: "object" = a separate thing that could be removed (cup, person, car, horse); "surface" = table, floor,
++wall, road, building facade; "far" = sky, distant mountains, horizon. shape: round flat things (plates, wheels,
++coins, clock faces, cup rims) are "disc"; boxes/books/buildings "box"; cans/bottles "cylinder"; people,
++animals, plants "organic"; flat surfaces "plane". box uses integers 0-1000 relative to image width/height.
++edges: what continues just beyond each image edge. background: one sentence describing the background
++behind the objects, suitable as an image-generation prompt."""
++
++
++@dataclass
++class SceneItem:
++    label: str
++    kind: str
++    shape: str
++    upright: bool
++    box: tuple[float, float, float, float]  # pixels, x0 y0 x1 y1
++
++
++@dataclass
++class SceneLayout:
++    items: list[SceneItem]
++    edges: dict[str, str] = field(default_factory=dict)
++    background: str = ""
++
++
++def _extract_json(text: str) -> dict:
++    t = re.sub(r"```(?:json)?", "", text)
++    i, j = t.find("{"), t.rfind("}")
++    if i < 0 or j <= i:
++        raise ValueError("no JSON object in VLM reply")
++    return json.loads(t[i : j + 1])
++
++
++def parse_layout_json(text: str, width: int, height: int, box_scale: float = 1000.0) -> SceneLayout:
++    """Parse the VLM's reply; boxes come as 0..box_scale relative coords and are converted to pixels."""
++    d = _extract_json(text)
++    items = []
++    for it in d.get("items", []):
++        b = it.get("box") or [0, 0, box_scale, box_scale]
++        x0, y0, x1, y1 = (float(v) for v in b[:4])
++        box = (
++            float(np.clip(x0 / box_scale * width, 0, width)),
++            float(np.clip(y0 / box_scale * height, 0, height)),
++            float(np.clip(x1 / box_scale * width, 0, width)),
++            float(np.clip(y1 / box_scale * height, 0, height)),
++        )
++        items.append(
++            SceneItem(
++                label=str(it.get("label", "thing")),
++                kind=str(it.get("kind", "object")).lower(),
++                shape=str(it.get("shape", "organic")).lower(),
++                upright=bool(it.get("upright", False)),
++                box=box,
++            )
++        )
++    edges = {k: str(v) for k, v in (d.get("edges") or {}).items()}
++    return SceneLayout(items=items, edges=edges, background=str(d.get("background", "")))
++
++
++def sanity_check(
++    layout: SceneLayout, masks: list[np.ndarray], big_frac: float = 0.5, top_frac: float = 0.05
++) -> tuple[SceneLayout, list[np.ndarray]]:
++    """Geometric checks on the VLM's labels.
++
++    - empty masks are dropped
++    - unknown shapes become "organic", unknown kinds "object"
++    - an "object" covering more than `big_frac` of the frame is a background surface
++    - sky / distant mountains / horizon touching the top of the frame are the far field
++    """
++    out_items, out_masks = [], []
++    for it, m in zip(layout.items, masks):
++        m = np.asarray(m, dtype=bool)
++        if not m.any():
++            continue
++        shape = it.shape if it.shape in SHAPES else "organic"
++        kind = it.kind if it.kind in KINDS else "object"
++        if kind == "object" and m.mean() > big_frac:
++            kind = "surface"
++        top_rows = max(1, int(round(top_frac * m.shape[0])))
++        if any(k in it.label.lower() for k in FAR_KEYWORDS) and m[:top_rows].any():
++            kind = "far"
++        if kind == "far" and not m[:top_rows].any():
++            kind = "surface"  # far field must reach the top of the frame
++        out_items.append(SceneItem(it.label, kind, shape, it.upright, tuple(it.box)))
++        out_masks.append(m)
++    return SceneLayout(out_items, dict(layout.edges), layout.background), out_masks
++
++
++def layout_to_json(layout: SceneLayout) -> str:
++    return json.dumps(asdict(layout), indent=2, ensure_ascii=False)
++
++
++def layout_from_json(text: str) -> SceneLayout:
++    d = json.loads(text)
++    return SceneLayout(
++        items=[SceneItem(i["label"], i["kind"], i["shape"], bool(i["upright"]), tuple(float(v) for v in i["box"])) for i in d["items"]],
++        edges=dict(d.get("edges", {})),
++        background=d.get("background", ""),
++    )
++
++
++def union_mask(masks: list[np.ndarray], layout: SceneLayout, kind: str, shape_hw: tuple[int, int]) -> np.ndarray:
++    out = np.zeros(shape_hw, dtype=bool)
++    for it, m in zip(layout.items, masks):
++        if it.kind == kind:
++            out |= m
++    return out
+diff --git a/demo_steps/shape_depth.py b/demo_steps/shape_depth.py
+new file mode 100644
+index 0000000..f1a01f1
+--- /dev/null
++++ b/demo_steps/shape_depth.py
+@@ -0,0 +1,176 @@
++"""Step 3: shape-based depth fix, applied per whole surface.
++
++Every move happens along the source camera's rays (x, y, z all scaled by the same factor),
++so the source view's pixels never change; Gaussian sizes scale by the same factor so their
++pixel footprint is unchanged too.
++  - disc objects: ellipse fit on the mask outline -> exact perspective disc normal
++  - planes / boxes / buildings: RANSAC plane on the surface's front points
++  - far field (sky, distant mountains, horizon): pushed far away so it only moves with rotation
++"""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++
++import numpy as np
++
++
++@dataclass(frozen=True)
++class Ellipse:
++    cx: float
++    cy: float
++    a: float  # semi-axis along `theta`
++    b: float
++    theta: float  # radians
++
++
++def fit_ellipse(uv: np.ndarray) -> Ellipse:
++    """Direct least-squares ellipse fit (Fitzgibbon et al. 1999, Halir-Flusser form)."""
++    uv = np.asarray(uv, dtype=np.float64)
++    mu = uv.mean(0)
++    s = uv.std() + 1e-12
++    x, y = (uv[:, 0] - mu[0]) / s, (uv[:, 1] - mu[1]) / s
++    D1 = np.stack([x * x, x * y, y * y], 1)
++    D2 = np.stack([x, y, np.ones_like(x)], 1)
++    S1, S2, S3 = D1.T @ D1, D1.T @ D2, D2.T @ D2
++    T = -np.linalg.solve(S3, S2.T)
++    M = S1 + S2 @ T
++    M = np.array([M[2] / 2.0, -M[1], M[0] / 2.0])
++    _, vecs = np.linalg.eig(M)
++    vecs = np.real(vecs)
++    cond = 4 * vecs[0] * vecs[2] - vecs[1] ** 2
++    a1 = vecs[:, np.argmax(cond)]
++    A, B, C = a1
++    Dd, Ee, Ff = T @ a1
++    # undo normalisation: conic in (x', y') with x' = (u - mu)/s
++    Cn = np.array([[A, B / 2, Dd / 2], [B / 2, C, Ee / 2], [Dd / 2, Ee / 2, Ff]])
++    Tn = np.array([[1 / s, 0, -mu[0] / s], [0, 1 / s, -mu[1] / s], [0, 0, 1]])
++    return _ellipse_from_conic(Tn.T @ Cn @ Tn)
++
++
++def _ellipse_from_conic(C: np.ndarray) -> Ellipse:
++    A, B2, D2 = C[0, 0], C[0, 1], C[0, 2]
++    Cc, E2, F = C[1, 1], C[1, 2], C[2, 2]
++    Q = np.array([[A, B2], [B2, Cc]])
++    centre = np.linalg.solve(Q, -np.array([D2, E2]))
++    k = -(F + np.array([D2, E2]) @ centre)
++    vals, vecs = np.linalg.eigh(Q / k)
++    axes = 1.0 / np.sqrt(np.abs(vals))
++    theta = float(np.arctan2(vecs[1, 0], vecs[0, 0]))
++    return Ellipse(float(centre[0]), float(centre[1]), float(axes[0]), float(axes[1]), theta)
++
++
++def ellipse_conic(e: Ellipse) -> np.ndarray:
++    """3x3 symmetric conic matrix C with [u v 1] C [u v 1]^T = 0 on the ellipse (normalised to |C| scale 1)."""
++    c, s = np.cos(e.theta), np.sin(e.theta)
++    R = np.array([[c, -s], [s, c]])
++    Q = R @ np.diag([1 / e.a**2, 1 / e.b**2]) @ R.T
++    ctr = np.array([e.cx, e.cy])
++    C = np.zeros((3, 3))
++    C[:2, :2] = Q
++    C[:2, 2] = C[2, :2] = -Q @ ctr
++    C[2, 2] = ctr @ Q @ ctr - 1.0
++    return C / np.abs(C).max()
++
++
++def disc_normal_candidates(C: np.ndarray, K: np.ndarray) -> list[np.ndarray]:
++    """The two disc normals consistent with image conic C (perspective circle pose).
++
++    The ellipse back-projects to an oblique cone x^T Q x = 0 with Q = K^T C K. With eigenvalues
++    l1 >= l2 > 0 > l3 the circle's plane normal is +-sqrt((l1-l2)/(l1-l3)) e1 + sqrt((l2-l3)/(l1-l3)) e3.
++    Normals are returned facing the camera (n . ray_to_centre < 0).
++    """
++    Q = K.T @ C @ K
++    vals, vecs = np.linalg.eigh(Q)
++    if (vals > 0).sum() == 1:  # make two eigenvalues positive
++        vals, vecs = -vals[::-1], vecs[:, ::-1]
++    order = np.argsort(-vals)
++    l1, l2, l3 = vals[order]
++    e1, e3 = vecs[:, order[0]], vecs[:, order[2]]
++    a = np.sqrt(max(l1 - l2, 0.0) / (l1 - l3))
++    b = np.sqrt(max(l2 - l3, 0.0) / (l1 - l3))
++    centre_ray = e3 if e3[2] > 0 else -e3  # cone axis is close to e3
++    out = []
++    for sgn in (1.0, -1.0):
++        n = sgn * a * e1 + b * e3
++        n /= np.linalg.norm(n)
++        if n @ centre_ray > 0:
++            n = -n
++        out.append(n)
++    return out
++
++
++def choose_normal(candidates: list[np.ndarray], prior: np.ndarray | None) -> np.ndarray:
++    """Pick the candidate closest (up to sign) to a prior direction, e.g. 'up' for upright objects."""
++    if prior is None:
++        return candidates[0]
++    p = prior / np.linalg.norm(prior)
++    return max(candidates, key=lambda n: abs(float(n @ p)))
++
++
++def fit_plane_ransac(
++    pts: np.ndarray, thresh: float, iters: int = 300, seed: int = 0, min_inlier_frac: float = 0.0
++) -> tuple[np.ndarray, float, np.ndarray]:
++    """RANSAC plane n.p + d = 0 (unit n), refined by least squares on inliers."""
++    pts = np.asarray(pts, dtype=np.float64)
++    rng = np.random.default_rng(seed)
++    best = None
++    if len(pts) < 3:
++        raise ValueError("need >= 3 points for a plane")
++    for _ in range(iters):
++        p = pts[rng.choice(len(pts), 3, replace=False)]
++        n = np.cross(p[1] - p[0], p[2] - p[0])
++        nn = np.linalg.norm(n)
++        if nn < 1e-12:
++            continue
++        n /= nn
++        d = -n @ p[0]
++        inl = np.abs(pts @ n + d) < thresh
++        if best is None or inl.sum() > best.sum():
++            best = inl
++    if best is None or best.sum() < max(3, min_inlier_frac * len(pts)):
++        raise ValueError("RANSAC found no plane")
++    q = pts[best]
++    c = q.mean(0)
++    n = np.linalg.svd(q - c)[2][-1]
++    d = -n @ c
++    inl = np.abs(pts @ n + d) < thresh
++    if n[2] > 0:  # face the camera, consistent sign
++        n, d = -n, -d
++    return n, float(d), inl
++
++
++def plane_offset_for_normal(pts: np.ndarray, normal: np.ndarray) -> float:
++    """Robust plane offset for a fixed normal: d = -median(n . p)."""
++    n = normal / np.linalg.norm(normal)
++    return float(-np.median(pts @ n))
++
++
++def snap_to_plane_along_rays(
++    xyz: np.ndarray, scales: np.ndarray, normal: np.ndarray, d: float, max_rel_change: float = 0.3
++) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
++    """Move each point along its source ray onto plane n.p + d = 0.
++
++    Points whose depth would change by more than `max_rel_change` (relative) stay put.
++    Returns (new_xyz, new_scales, ratio) where ratio is the per-point depth factor applied (1 = unchanged).
++    """
++    n = normal / np.linalg.norm(normal)
++    xyz = np.asarray(xyz, dtype=np.float64)
++    denom = xyz @ n
++    with np.errstate(divide="ignore", invalid="ignore"):
++        ratio = -d / denom  # p' = ratio * p lies on the plane
++    ok = np.isfinite(ratio) & (ratio > 0) & (np.abs(ratio - 1.0) <= max_rel_change + 1e-12)
++    ratio = np.where(ok, ratio, 1.0)
++    return xyz * ratio[:, None], np.asarray(scales) * ratio[:, None], ratio
++
++
++def scale_surface(xyz: np.ndarray, scales: np.ndarray, factor: float) -> tuple[np.ndarray, np.ndarray]:
++    """Move/scale a whole surface together along rays (source view unchanged)."""
++    return np.asarray(xyz) * factor, np.asarray(scales) * factor
++
++
++def push_to_far(xyz: np.ndarray, scales: np.ndarray, far_depth: float) -> tuple[np.ndarray, np.ndarray]:
++    """Far-field layer: place every point at depth `far_depth` along its ray."""
++    xyz = np.asarray(xyz, dtype=np.float64)
++    ratio = far_depth / np.maximum(xyz[:, 2], 1e-9)
++    return xyz * ratio[:, None], np.asarray(scales) * ratio[:, None]
+diff --git a/eval_wildrgbd_cvpdl.py b/eval_wildrgbd_cvpdl.py
+index ee79712..7078c2a 100644
+--- a/eval_wildrgbd_cvpdl.py
++++ b/eval_wildrgbd_cvpdl.py
+@@ -50,7 +50,12 @@ PARTS = ["cup.z01", "cup.z02", "cup.z03", "cup.zip"]
+ # ---------------------------------------------------------------------------
+ # WildRGB-D scene loading (identical pose & target selection to sharp-side-completion)
+ # ---------------------------------------------------------------------------
+-def load_wildrgbd_scene(z: RemoteSplitZip, scene: str, cache: Path) -> dict:
++def angle_tolerance(target_angle: float) -> float:
++    """±7.5° for the original 15°+ targets; tighter for small angles so 5° never picks the input frame."""
++    return ANGLE_TOL if target_angle >= 15 else max(1.0, 0.3 * float(target_angle))
++
++
++def load_wildrgbd_scene(z: RemoteSplitZip, scene: str, cache: Path, target_angles: list[float] | None = None) -> dict:
+     root = f"cup/{scene}"
+     meta = json.loads(z.read(f"{root}/metadata"))
+     k = np.array(meta["K"]).reshape(3, 3).T  # stored column-major
+@@ -82,9 +87,9 @@ def load_wildrgbd_scene(z: RemoteSplitZip, scene: str, cache: Path) -> dict:
+     d0 = view_dir(fid0)
+     angles = {fid: float(np.degrees(np.arccos(np.clip(view_dir(fid) @ d0, -1, 1)))) for fid in poses}
+     targets = []
+-    for a in TARGET_ANGLES:
+-        fid, ang = min(angles.items(), key=lambda kv: abs(kv[1] - a))
+-        if abs(ang - a) <= ANGLE_TOL:
++    for a in target_angles or TARGET_ANGLES:
++        fid, ang = min(((f, x) for f, x in angles.items() if f != fid0), key=lambda kv: abs(kv[1] - a))
++        if abs(ang - a) <= angle_tolerance(a):
+             targets.append(dict(target_angle=a, angle=ang, fid=fid))
+ 
+     input_png = cache / scene / "rgb" / f"{fid0:05d}.png"
+@@ -234,7 +239,11 @@ def render_target_view(
+     return white_t.numpy(), (alpha_t.numpy() > 0.5)
+ 
+ 
+-def summarize(results: dict, out_dir: Path, method_names: list[str]) -> None:
++def summarize(results: dict, out_dir: Path, method_names: list[str], target_angles: list[float] | None = None) -> None:
++    if target_angles is None:
++        seen = {r["target_angle"] for s in results.values() for r in s["targets"]}
++        target_angles = sorted(seen) if seen else TARGET_ANGLES
++
+     def build_table(scope_key: str, title: str) -> list[str]:
+         lines = [
+             f"### {title}",
+@@ -242,7 +251,7 @@ def summarize(results: dict, out_dir: Path, method_names: list[str]) -> None:
+             "| target angle | n | method | PSNR ↑ | SSIM ↑ | LPIPS ↓ | DISTS ↓ | coverage ↑ |",
+             "|---|---|---|---|---|---|---|---|",
+         ]
+-        for a in TARGET_ANGLES:
++        for a in target_angles:
+             recs = [r for s in results.values() for r in s["targets"] if r["target_angle"] == a]
+             if not recs:
+                 continue
+diff --git a/eval_wildrgbd_unified.py b/eval_wildrgbd_unified.py
+index 52c30fe..85a307e 100644
+--- a/eval_wildrgbd_unified.py
++++ b/eval_wildrgbd_unified.py
+@@ -43,6 +43,8 @@ from eval_wildrgbd_cvpdl import (
+ from remote_zip import RemoteSplitZip
+ from run_multiview_pipeline import _load_sharp_predictor, run_multiview_pipeline
+ from run_unified_pipeline import run_unified_pipeline
++from run_multiview_pipeline import _estimate_scene_pivot
++from demo_steps.cli import build_configs, demo_options, pop_demo_kwargs
+ 
+ LOGGER = logging.getLogger(__name__)
+ 
+@@ -84,6 +86,10 @@ LOGGER = logging.getLogger(__name__)
+ )
+ @click.option("--orbit-video/--no-orbit-video", default=True, show_default=True, help="每個場景輸出多方法並排環繞 Demo 影片 (.mp4)")
+ @click.option("--demo-yaw-range", type=float, default=60.0, show_default=True)
++@click.option("--target-angles", type=str, default="5,10,12,15,30,45,60,90,120", show_default=True, help="評測角度（含提案主軸 ±12° 內的小角度）")
++@click.option("--methods", type=str, default="sharp,fg_only,bg_only,unified", show_default=True,
++              help="逗號分隔，可選 sharp,fg_only,bg_only,unified,demo（demo = layered 第 2-8 步、不跑 Stage 1）")
++@demo_options
+ def main(
+     sharp_ckpt: Path | None,
+     output_dir: Path,
+@@ -109,6 +115,9 @@ def main(
+     renderer_kind: str,
+     orbit_video: bool,
+     demo_yaw_range: float,
++    target_angles: str,
++    methods: str,
++    **demo_kw,
+ ):
+     logging_utils.configure(logging.INFO)
+     if not torch.cuda.is_available():
+@@ -135,10 +144,15 @@ def main(
+     sharp_net, sharp_predictor = _load_sharp_predictor(sharp_ckpt, device, use_fp16=True)
+     yaws = [float(x.strip()) for x in orbit_yaws.split(",") if x.strip()]
+ 
+-    method_order = ["sharp", "fg_only"]
+-    if include_bg_only:
+-        method_order.append("bg_only")
+-    method_order.append("unified")
++    demo_kw = pop_demo_kwargs(demo_kw)
++    layered_cfg, model_cfg = build_configs(demo_kw)
++    angles = [float(a) for a in target_angles.split(",") if a.strip()]
++    method_order = [m.strip() for m in methods.split(",") if m.strip()]
++    if not include_bg_only and "bg_only" in method_order:
++        method_order.remove("bg_only")
++    unknown = set(method_order) - {"sharp", "fg_only", "bg_only", "unified", "demo"}
++    if unknown:
++        raise click.BadParameter(f"未知方法: {sorted(unknown)}")
+ 
+     results_path = output_dir / "results.json"
+     results = json.loads(results_path.read_text(encoding="utf-8")) if results_path.exists() else {}
+@@ -149,7 +163,7 @@ def main(
+             continue
+ 
+         t0 = time.time()
+-        sd = load_wildrgbd_scene(z, scene, data_dir / "cup")
++        sd = load_wildrgbd_scene(z, scene, data_dir / "cup", target_angles=angles)
+         if not sd["targets"]:
+             LOGGER.warning("%s 無符合角度的目標影格，跳過。", scene)
+             continue
+@@ -172,44 +186,70 @@ def main(
+             save_ply(g0.to("cpu"), f0, (h, w), base_ply)
+             _, orig_meta = load_ply(base_ply)
+ 
++        raw_methods = {"sharp": g0}
++        pivot = None
+         # Unified pipeline (Stage 1 FG -> Stage 2 BG -> Stage 3 Joint gsplat)
+-        unified_res = run_unified_pipeline(
+-            g0=g0,
+-            meta=orig_meta,
+-            rgb0=sd["rgb0"],
+-            output_dir=scene_out / "unified",
+-            sharp_net=sharp_net,
+-            sharp_predictor=sharp_predictor,
+-            stem=safe_name,
+-            enable_fg=True,
+-            enable_bg=True,
+-            object_mask_np=sd["mask0"] if use_gt_mask else None,
+-            zp_steps=zp_steps,
+-            zp_seed=zp_seed,
+-            inpaint_backend=inpaint_backend.lower(),
+-            inpaint_prompt=inpaint_prompt,
+-            inpaint_neg_prompt=inpaint_neg_prompt,
+-            inpaint_steps=inpaint_steps,
+-            inpaint_guidance=inpaint_guidance,
+-            gemini_model=gemini_model,
+-            gemini_api_key=gemini_api_key,
+-            view_mode=view_mode.lower(),
+-            orbit_yaws=yaws,
+-            steps=steps,
+-            front_dedup_ratio=front_dedup_ratio,
+-            refine_fg_colors=refine_fg_colors,
+-            render_orbit_compare=False,
+-        )
+-        assert unified_res.g_fg is not None
+-
+-        raw_methods = {
+-            "sharp": g0,
+-            "fg_only": unified_res.g_fg,
+-            "unified": unified_res.g_final,
+-        }
++        unified_res = None
++        if "unified" in method_order or "fg_only" in method_order:
++            unified_res = run_unified_pipeline(
++                g0=g0,
++                meta=orig_meta,
++                rgb0=sd["rgb0"],
++                output_dir=scene_out / "unified",
++                sharp_net=sharp_net,
++                sharp_predictor=sharp_predictor,
++                stem=safe_name,
++                enable_fg=True,
++                enable_bg=True,
++                object_mask_np=sd["mask0"] if use_gt_mask else None,
++                zp_steps=zp_steps,
++                zp_seed=zp_seed,
++                inpaint_backend=inpaint_backend.lower(),
++                inpaint_prompt=inpaint_prompt,
++                inpaint_neg_prompt=inpaint_neg_prompt,
++                inpaint_steps=inpaint_steps,
++                inpaint_guidance=inpaint_guidance,
++                gemini_model=gemini_model,
++                gemini_api_key=gemini_api_key,
++                view_mode=view_mode.lower(),
++                orbit_yaws=yaws,
++                steps=steps,
++                front_dedup_ratio=front_dedup_ratio,
++                refine_fg_colors=refine_fg_colors,
++                render_orbit_compare=False,
++            )
++            assert unified_res.g_fg is not None
++            raw_methods["fg_only"] = unified_res.g_fg
++            raw_methods["unified"] = unified_res.g_final
++            pivot = unified_res.pivot
++
++        # SHARP_DEMO layered steps 2-8 (no Stage 1)
++        if "demo" in method_order:
++            LOGGER.info("========== [Demo] layered steps 2-8 ==========")
++            demo_res = run_unified_pipeline(
++                g0=g0,
++                meta=orig_meta,
++                rgb0=sd["rgb0"],
++                output_dir=scene_out / "demo",
++                sharp_net=sharp_net,
++                sharp_predictor=sharp_predictor,
++                stem=f"{safe_name}_demo",
++                enable_fg=False,
++                enable_bg=True,
++                object_mask_np=sd["mask0"] if use_gt_mask else None,
++                render_orbit_compare=False,
++                bg_mode="layered",
++                layered_cfg=layered_cfg,
++                model_cfg=model_cfg,
++                reparse=demo_kw.get("reparse", False),
++            )
++            raw_methods["demo"] = demo_res.g_final
++            pivot = pivot if pivot is not None else demo_res.pivot
++        if pivot is None:
++            pivot = _estimate_scene_pivot(g0, f0, w, h, object_mask_np=sd["mask0"])
+ 
+         # Optional Stage-2-only ablation (CVPDL without Stage-1 Zero123++)
+-        if include_bg_only:
++        if "bg_only" in method_order:
+             LOGGER.info("========== [Ablation] BG-Only (CVPDL without Stage 1 FG) ==========")
+             g_bg_only, _ = run_multiview_pipeline(
+                 orig_gs_gpu=g0,
+@@ -228,7 +268,7 @@ def main(
+                 object_mask_np=sd["mask0"],
+                 steps=steps,
+                 front_dedup_ratio=front_dedup_ratio,
+-                pivot_override=unified_res.pivot,
++                pivot_override=pivot,
+                 render_video=False,
+                 stem=f"{safe_name}_bg_only",
+                 sharp_net_and_wrapper=(sharp_net, sharp_predictor),
+@@ -274,7 +314,7 @@ def main(
+                 methods_gpu=raw_methods,
+                 method_order=method_order,
+                 meta=orig_meta,
+-                pivot=unified_res.pivot,
++                pivot=pivot,
+                 output_path=output_dir / f"{safe_name}_ablation_orbit.mp4",
+                 yaw_range=demo_yaw_range,
+                 num_frames=120,
+@@ -295,7 +335,7 @@ def main(
+         del g0, unified_res, raw_methods, scaled_methods
+         torch.cuda.empty_cache()
+ 
+-    summarize(results, output_dir, method_order)
++    summarize(results, output_dir, method_order, target_angles=angles)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/run_unified_pipeline.py b/run_unified_pipeline.py
+index 333cf8a..c535ec7 100644
+--- a/run_unified_pipeline.py
++++ b/run_unified_pipeline.py
+@@ -36,6 +36,9 @@ from compare_plys_wildrgbd import _render_multi_orbit_mp4
+ from cvpdl_utils import squeeze_gs
+ from fg_side_completion import ForegroundCompletionResult, run_foreground_side_completion
+ from run_multiview_pipeline import _estimate_scene_pivot, _load_sharp_predictor, run_multiview_pipeline
++from demo_steps.cli import apply_preset, build_configs, demo_options, pop_demo_kwargs
++from demo_steps.core import LayeredConfig
++from demo_steps.layered_pipeline import DemoModelConfig, run_layered_completion
+ 
+ LOGGER = logging.getLogger(__name__)
+ 
+@@ -88,6 +91,10 @@ def run_unified_pipeline(
+     refine_fg_colors: bool = False,
+     render_orbit_compare: bool = True,
+     demo_yaw_range: float = 60.0,
++    bg_mode: str = "recursive",
++    layered_cfg: LayeredConfig | None = None,
++    model_cfg: DemoModelConfig | None = None,
++    reparse: bool = False,
+ ) -> UnifiedPipelineResult:
+     """Execute Stage 1 (FG) -> Stage 2 (BG) -> Stage 3 (Joint gsplat) on `g0`."""
+     device = g0.mean_vectors.device
+@@ -135,9 +142,30 @@ def run_unified_pipeline(
+     # Stage 2 & 3: Background Disocclusion Repair + Unified Joint gsplat Refinement
+     # ------------------------------------------------------------------
+     bg_report = None
++    layered_report = None
+     g_final = g_stage1
+ 
+-    if enable_bg:
++    if enable_bg and bg_mode == "layered":
++        LOGGER.info("========== [Stage 2 layered] SHARP_DEMO steps 2-8 (parse, shape depth, ±%.0f° path, rubber sheet, reveal, FLUX canvas, back-layer lift) ==========",
++                    (layered_cfg or LayeredConfig()).orbit_deg)
++        t_bg = time.time()
++        g_final, _tags, pivot_l, layered_report = run_layered_completion(
++            g_in=g_stage1,
++            meta=meta,
++            rgb0=rgb0,
++            output_dir=output_dir / "stage2_layered",
++            cfg=layered_cfg or LayeredConfig(),
++            mcfg=model_cfg or DemoModelConfig(),
++            base_tags=base_tags,
++            object_mask_np=active_obj_mask,
++            pivot_override=pivot_override,
++            reparse=reparse,
++        )
++        if pivot_override is None:
++            pivot_override = pivot_l
++        timings["stage2_layered"] = round(time.time() - t_bg, 2)
++        LOGGER.info("[Stage 2 layered] 不跑 Stage 3 gsplat 微調（demo 直接合併）；新增 %d 顆 Gaussian", layered_report["n_added"])
++    elif enable_bg:
+         LOGGER.info("========== [Stage 2 & 3] Background Disocclusion (CVPDL) + Joint gsplat ==========")
+         t_bg = time.time()
+         g_final, bg_report = run_multiview_pipeline(
+@@ -201,7 +229,8 @@ def run_unified_pipeline(
+             methods_vid["+FG (Zero123++)"] = fg_res.g_fg
+             order.append("+FG (Zero123++)")
+         if enable_bg:
+-            label = f"+FG+BG ({inpaint_backend})" if enable_fg else f"+BG ({inpaint_backend})"
++            tag = "layered FLUX" if bg_mode == "layered" else inpaint_backend
++            label = f"+FG+BG ({tag})" if enable_fg else f"+BG ({tag})"
+             methods_vid[label] = g_final
+             order.append(label)
+ 
+@@ -222,7 +251,8 @@ def run_unified_pipeline(
+         "stem": stem,
+         "enable_fg": enable_fg,
+         "enable_bg": enable_bg,
+-        "inpaint_backend": inpaint_backend if enable_bg else None,
++        "bg_mode": bg_mode if enable_bg else None,
++        "inpaint_backend": inpaint_backend if (enable_bg and bg_mode == "recursive") else ("flux" if enable_bg else None),
+         "view_mode": view_mode,
+         "orbit_yaws": orbit_yaws,
+         "refine_fg_colors": refine_fg_colors,
+@@ -234,6 +264,7 @@ def run_unified_pipeline(
+         },
+         "stage1_align_metrics": fg_res.align_metrics if fg_res is not None else None,
+         "stage2_bg_summary": bg_report["fusion_summary"] if bg_report is not None else None,
++        "stage2_layered_summary": {k: v for k, v in layered_report.items() if k not in ("layout", "config")} if layered_report else None,
+         "timings_sec": timings,
+     }
+     (output_dir / "unified_summary.json").write_text(
+@@ -290,7 +321,10 @@ def run_unified_pipeline(
+ @click.option("--refine-fg-colors/--freeze-fg-colors", default=False, show_default=True, help="微調時是否對 Stage-1 前景做極輕量調色 (lr=0.002)")
+ @click.option("--render-video/--no-render-video", default=True, show_default=True)
+ @click.option("--demo-yaw-range", type=float, default=60.0, show_default=True)
++@demo_options
++@click.pass_context
+ def main(
++    ctx: click.Context,
+     image: Path,
+     sharp_ckpt: Path | None,
+     focal_px: float | None,
+@@ -321,8 +355,13 @@ def main(
+     refine_fg_colors: bool,
+     render_video: bool,
+     demo_yaw_range: float,
++    **demo_kw,
+ ):
+     logging_utils.configure(logging.INFO)
++    pre = apply_preset(ctx, dict(demo_kw, enable_fg=enable_fg, demo_yaw_range=demo_yaw_range))
++    enable_fg, demo_yaw_range = pre.pop("enable_fg"), pre.pop("demo_yaw_range")
++    demo_kw = pop_demo_kwargs(pre)
++    layered_cfg, model_cfg = build_configs(demo_kw)
+     if not torch.cuda.is_available():
+         LOGGER.error("本統一管線需要 CUDA GPU。")
+         raise SystemExit(1)
+@@ -386,6 +425,10 @@ def main(
+         refine_fg_colors=refine_fg_colors,
+         render_orbit_compare=render_video,
+         demo_yaw_range=demo_yaw_range,
++        bg_mode=demo_kw["bg_mode"],
++        layered_cfg=layered_cfg,
++        model_cfg=model_cfg,
++        reparse=demo_kw["reparse"],
+     )
+     LOGGER.info("全部完成！耗時: %s", json.dumps(res.report["timings_sec"], ensure_ascii=False))
+ 
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..5801bea
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,4 @@
++import sys
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+diff --git a/tests/test_camera_path.py b/tests/test_camera_path.py
+new file mode 100644
+index 0000000..fc49961
+--- /dev/null
++++ b/tests/test_camera_path.py
+@@ -0,0 +1,46 @@
++import math
++
++import numpy as np
++
++from demo_steps.camera_path import orbit_poses, orbit_w2c
++from demo_steps.geometry import intrinsics, project
++
++
++def _reference_make_orbit_w2c(pivot, yaw_deg):
++    """numpy copy of cvpdl_utils.make_orbit_w2c (pitch=0) for comparison."""
++    ay = math.radians(yaw_deg)
++    cy, sy = math.cos(ay), math.sin(ay)
++    ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
++    cam = pivot + ry @ (-pivot)
++    fwd = (pivot - cam) / np.linalg.norm(pivot - cam)
++    right = np.cross([0, 1.0, 0], fwd)
++    right /= np.linalg.norm(right)
++    down = np.cross(fwd, right)
++    r_c2w = np.stack([right, down, fwd], axis=1)
++    w2c = np.eye(4)
++    w2c[:3, :3] = r_c2w.T
++    w2c[:3, 3] = -(r_c2w.T @ cam)
++    return w2c
++
++
++def test_matches_existing_orbit_when_gravity_is_camera_y():
++    pivot = np.array([0.0, 0.0, 2.5])
++    for yaw in (-12, -5, 7, 12):
++        assert np.allclose(orbit_w2c(pivot, np.array([0, 1.0, 0]), yaw), _reference_make_orbit_w2c(pivot, yaw), atol=1e-9)
++
++
++def test_tilted_gravity_horizontal_arc_and_pivot_fixed():
++    pivot = np.array([0.3, 0.2, 3.0])
++    g = np.array([0.0, 0.9, 0.35])  # camera pitched down
++    g /= np.linalg.norm(g)
++    K = intrinsics(500, 640, 480)
++    uv0, _ = project(pivot[None], K)
++    for yaw, w2c in orbit_poses(pivot, g, max_deg=12, n=7):
++        R, t = w2c[:3, :3], w2c[:3, 3]
++        c = -R.T @ t
++        assert abs(np.linalg.norm(c - pivot) - np.linalg.norm(pivot)) < 1e-9  # on circle around pivot
++        assert abs((c - pivot) @ g - (-pivot) @ g) < 1e-9  # height along gravity unchanged
++        uv, _ = project(pivot[None], K, w2c)
++        assert np.abs(uv - uv0).max() < 1e-6  # subject stays put on screen
++    yaws = [y for y, _ in orbit_poses(pivot, g, max_deg=12, n=7)]
++    assert min(yaws) == -12 and max(yaws) == 12 and 0 not in yaws
+diff --git a/tests/test_canvas_inpaint.py b/tests/test_canvas_inpaint.py
+new file mode 100644
+index 0000000..6bd54e0
+--- /dev/null
++++ b/tests/test_canvas_inpaint.py
+@@ -0,0 +1,49 @@
++import numpy as np
++
++from demo_steps.canvas_inpaint import CanvasCompleter, make_outpaint_canvas, match_color_stats, seam_score
++
++
++def _ref():
++    img = np.zeros((40, 60, 3), np.uint8)
++    img[...] = (100, 150, 200)
++    mask = np.zeros((40, 60), bool)
++    mask[10:30, 20:40] = True
++    return img, mask
++
++
++def test_seam_prefers_matching_colour():
++    img, mask = _ref()
++    good, bad = img.copy(), img.copy()
++    good[mask] = (102, 148, 201)
++    bad[mask] = (10, 240, 30)
++    assert seam_score(good, img, mask) < seam_score(bad, img, mask)
++
++
++def test_completer_picks_best_seed_and_keeps_known_pixels():
++    img, mask = _ref()
++
++    def backend(rgb, m, prompt, seed):
++        out = rgb.copy()
++        out[m] = (100, 150, 200) if seed == 7 else (0, 0, 0)
++        out[0, 0] = (1, 2, 3)  # backends may touch unmasked pixels; completer must restore them
++        return out
++
++    comp = CanvasCompleter(backend=backend, seeds=(1, 7), prefill=lambda rgb, m: rgb)
++    out, info = comp.complete(img, mask, prompt="wall")
++    assert info["chosen_seed"] == 7
++    assert np.array_equal(out[~mask], img[~mask])
++
++
++def test_outpaint_canvas_layout():
++    img, _ = _ref()
++    canvas, m = make_outpaint_canvas(img, dict(left=3, right=4, top=2, bottom=1))
++    assert canvas.shape == (43, 67, 3)
++    assert np.array_equal(canvas[2:42, 3:63], img) and not m[2:42, 3:63].any() and m.sum() == 43 * 67 - 40 * 60
++
++
++def test_colour_stats_match_surrounding_band():
++    img, mask = _ref()
++    cand = img.copy()
++    cand[mask] = (130, 180, 230)
++    fixed = match_color_stats(cand, img, mask, band=4)
++    assert np.abs(fixed[mask].astype(float).mean(0) - [100, 150, 200]).max() < 1.5
+diff --git a/tests/test_core_smoke.py b/tests/test_core_smoke.py
+new file mode 100644
+index 0000000..6ebafcb
+--- /dev/null
++++ b/tests/test_core_smoke.py
+@@ -0,0 +1,101 @@
++"""CPU smoke test: fake SHARP scene + fake VLM layout + fake FLUX, through steps 3-8."""
++
++import numpy as np
++
++from demo_steps import TAG_FAR_FIELD, TAG_G0, TAG_GENERATED
++from demo_steps.canvas_inpaint import CanvasCompleter
++from demo_steps.core import LayeredConfig, SceneArrays, grid_dedup, run_layered_core
++from demo_steps.geometry import intrinsics, pixel_grid, project, unproject
++from demo_steps.scene_parse import SceneItem, SceneLayout
++
++W, H, F = 96, 72, 90.0
++
++
++def _fake_sharp_scene():
++    K = intrinsics(F, W, H)
++    uv = pixel_grid(H, W)
++    u, v = uv[:, 0], uv[:, 1]
++    sky = v < 12
++    obj = (u >= 36) & (u < 60) & (v >= 30) & (v < 60)
++    rng = np.random.default_rng(0)
++    z = np.where(obj, 1.5 + rng.normal(0, 0.01, len(u)), 4.0)  # noisy object front, flat wall
++    z = np.where(sky, 6.0, z)
++    xyz = unproject(uv, z, K)
++    n = len(xyz)
++    scene = SceneArrays(
++        means=xyz,
++        scales=np.full((n, 3), 0.6 * z[:, None] / F),
++        quats=np.tile([1.0, 0, 0, 0], (n, 1)),
++        colors=np.full((n, 3), 0.3),
++        opacities=np.full(n, 0.9),
++        f_px=F,
++        width=W,
++        height=H,
++    )
++    masks = [obj.reshape(H, W), sky.reshape(H, W), (~obj & ~sky).reshape(H, W)]
++    layout = SceneLayout(
++        items=[
++            SceneItem("box", "object", "box", True, (36, 30, 60, 60)),
++            SceneItem("sky", "far", "plane", False, (0, 0, W, 12)),
++            SceneItem("wall", "surface", "plane", True, (0, 12, W, H)),
++        ],
++        edges={"left": "wall", "right": "wall", "top": "sky", "bottom": "floor"},
++        background="a plain grey wall",
++    )
++    return scene, layout, masks
++
++
++def _fake_flux(rgb, mask, prompt, seed):
++    out = rgb.copy()
++    out[mask] = (90, 90, 90) if seed == 1 else (250, 0, 0)
++    return out
++
++
++def test_layered_core_end_to_end_on_cpu():
++    scene, layout, masks = _fake_sharp_scene()
++    n0 = len(scene.means)
++    uv0, _ = project(scene.means, scene.K)
++    rgb = np.full((H, W, 3), 90, np.uint8)
++    completer = CanvasCompleter(backend=_fake_flux, seeds=(0, 1), prefill=None)
++    pivot = np.array([0.0, 0.0, 1.8])
++    res = run_layered_core(scene, rgb, layout, masks, completer, pivot, gravity=None, cfg=LayeredConfig(), dedup_fn=grid_dedup)
++    rep = res.report
++
++    # original points keep their source-view pixels (only moved along rays)
++    uv1, _ = project(res.scene.means[:n0], scene.K)
++    assert np.abs(uv1 - uv0).max() < 1e-6
++    # far field: sky pushed far and tagged
++    assert rep["far_field"]["n"] == masks[1].sum()
++    assert (res.tags[:n0][masks[1].ravel()] == TAG_FAR_FIELD).all()
++    # rubber sheet + reveal + margins happened
++    assert rep["revealed_px"] > 0 and rep["revealed_px"] < rep["object_px"]
++    assert rep["margins"]["left"] > 0 and rep["margins"]["right"] > 0
++    # both generated layers: the seed with matching colour wins
++    assert rep["layer_B"]["chosen_seed"] == 1 and rep["layer_A"]["chosen_seed"] == 1
++    added = res.tags[n0:]
++    assert len(added) == rep["n_added"] > 0 and set(np.unique(added)) <= {TAG_GENERATED, TAG_FAR_FIELD}
++    # outpainted sky beyond the top edge continues the far field
++    ga_tags = added[rep["layer_B"]["n_lifted"] :]
++    assert (ga_tags == TAG_FAR_FIELD).any() and (ga_tags == TAG_GENERATED).any()
++    # back layer: generated points behind the object are never nearer than the wall behind it
++    gb = res.scene.means[n0 : n0 + rep["layer_B"]["n_lifted"]]
++    assert (gb[:, 2] >= 1.5 * 1.02 - 1e-9).all() and np.allclose(gb[:, 2], 4.0, rtol=0.05)
++    # arrays stay consistent
++    for a in (res.scene.scales, res.scene.quats, res.scene.colors):
++        assert len(a) == len(res.scene.means)
++    assert len(res.scene.opacities) == len(res.tags) == len(res.scene.means)
++
++
++def test_switches_turn_steps_off():
++    scene, layout, masks = _fake_sharp_scene()
++    means0 = scene.means.copy()
++    cfg = LayeredConfig(shape_depth=False, far_field=False, cut_rubber_sheet=False, back_layer=False, outpaint=False)
++    res = run_layered_core(scene, np.zeros((H, W, 3), np.uint8), layout, masks, None, np.array([0, 0, 1.8]), cfg=cfg)
++    assert np.array_equal(res.scene.means, means0) and (res.tags == TAG_G0).all()
++    assert "far_field" not in res.report and "rubber_sheet" not in res.report
++
++
++def test_grid_dedup_drops_near_duplicates():
++    ex = np.array([[0.0, 0.0, 1.0]])
++    cand = np.array([[0.001, 0.0, 1.0], [5.0, 5.0, 5.0]])
++    assert grid_dedup(ex, cand, 0.01).tolist() == [False, True]
+diff --git a/tests/test_layer_lift.py b/tests/test_layer_lift.py
+new file mode 100644
+index 0000000..e246611
+--- /dev/null
++++ b/tests/test_layer_lift.py
+@@ -0,0 +1,69 @@
++import numpy as np
++
++from demo_steps.geometry import intrinsics, pixel_grid, project, unproject
++from demo_steps.layer_lift import enforce_behind, extrapolate_canvas_depth, fill_back_depth, lift_pixels
++
++W, H, F = 64, 48, 60.0
++K = intrinsics(F, W, H)
++
++
++def test_fill_back_depth_recovers_slanted_background():
++    u = np.arange(W)[None, :].repeat(H, 0).astype(float)
++    bg = 3.0 + 0.01 * u
++    depth = bg.copy()
++    hole = np.zeros((H, W), bool)
++    hole[10:30, 20:40] = True
++    depth[hole] = 1.0  # foreground object in front
++    filled = fill_back_depth(depth, hole)
++    assert np.allclose(filled[hole], bg[hole], atol=1e-9)
++    assert np.array_equal(filled[~hole], depth[~hole])
++
++
++def test_enforce_behind_never_nearer():
++    gen = np.array([1.0, 5.0, 2.9])
++    behind = np.array([3.0, 3.0, 3.0])
++    assert np.array_equal(enforce_behind(gen, behind), [3.0, 5.0, 3.0])
++
++
++def test_lift_one_gaussian_per_pixel_on_its_ray():
++    rgb = np.zeros((H, W, 3), np.uint8)
++    rgb[..., 0] = 255
++    depth = np.full((H, W), 2.0)
++    mask = np.zeros((H, W), bool)
++    mask[5:15, 7:19] = True
++    g = lift_pixels(rgb, depth, mask, K, scale_mult=0.6)
++    assert len(g["means"]) == mask.sum()
++    uv, z = project(g["means"], K)
++    vs, us = np.nonzero(mask)
++    assert np.allclose(uv, np.stack([us, vs], 1)) and np.allclose(z, 2.0)
++    assert np.allclose(g["scales"], 0.6 * 2.0 / F)
++    assert np.allclose(g["colors"], [[1.0, 0.0, 0.0]])  # sRGB 255 -> linear 1.0
++    assert g["quats"].shape == (mask.sum(), 4) and np.allclose(g["quats"][:, 0], 1.0)
++
++
++def test_canvas_depth_extrapolates_plane():
++    n = np.array([0.2, -0.3, -1.0])
++    n /= np.linalg.norm(n)
++    d = 3.0
++    uv = pixel_grid(H, W)
++    from demo_steps.geometry import pixel_rays
++
++    r = pixel_rays(uv, K)
++    z = -d / (r @ n)
++    depth = z.reshape(H, W)
++    margins = dict(left=5, right=6, top=3, bottom=4)
++    canvas, Kc = extrapolate_canvas_depth(depth, margins, K)
++    assert canvas.shape == (H + 7, W + 11)
++    assert np.allclose(canvas[3 : 3 + H, 5 : 5 + W], depth)
++    cuv = pixel_grid(*canvas.shape)
++    zc = -d / (pixel_rays(cuv, Kc) @ n)
++    assert np.allclose(canvas.ravel(), zc, rtol=1e-6)
++
++
++def test_fill_back_depth_handles_rows_with_nothing_known():
++    depth = np.full((H, W), 4.0)
++    hole = np.zeros((H, W), bool)
++    hole[:10] = True  # e.g. sky rows with no near points at all
++    depth[hole] = np.inf
++    filled = fill_back_depth(depth, hole)
++    assert np.isfinite(filled).all() and np.allclose(filled[hole], 4.0)
+diff --git a/tests/test_reveal.py b/tests/test_reveal.py
+new file mode 100644
+index 0000000..db4fbb8
+--- /dev/null
++++ b/tests/test_reveal.py
+@@ -0,0 +1,38 @@
++import numpy as np
++
++from demo_steps.geometry import intrinsics, pixel_grid, unproject
++from demo_steps.reveal import back_layer_reveal, outpaint_margins
++
++W, H, F = 80, 60, 70.0
++K = intrinsics(F, W, H)
++
++
++def _translate(tx):
++    w2c = np.eye(4)
++    w2c[0, 3] = -tx  # camera centre at (+tx, 0, 0)
++    return w2c
++
++
++def test_outpaint_margins_match_hand_parallax():
++    m = outpaint_margins(K, W, H, [_translate(0.2), _translate(-0.2)], border_depth=2.0)
++    shift = F * 0.2 / 2.0  # 7 px
++    assert m["right"] == int(np.ceil(shift)) and m["left"] == int(np.ceil(shift))
++    assert m["top"] == 0 and m["bottom"] == 0
++
++
++def test_back_layer_reveal_is_edge_band_behind_object():
++    uv = pixel_grid(H, W)
++    obj = (uv[:, 0] >= 30) & (uv[:, 0] < 50) & (uv[:, 1] >= 20) & (uv[:, 1] < 40)
++    # SHARP front layer: object at z=1, background z=3 only where visible (nothing behind the object)
++    xyz = unproject(uv, np.where(obj, 1.0, 3.0), K)
++    radius = np.ones(len(xyz))
++    obj_mask = obj.reshape(H, W)
++    back_depth = np.full((H, W), 3.0)
++    tx = 0.09  # parallax between z=1 and z=3: 70*0.09*(2/3) = 4.2 px
++    revealed = back_layer_reveal(xyz, radius, back_depth, obj_mask, K, W, H, [_translate(tx), _translate(-tx)])
++    assert revealed.sum() > 0 and not (revealed & ~obj_mask).any()
++    vs, us = np.nonzero(revealed)
++    dist_to_edge = np.minimum(us - 30, 49 - us)
++    assert dist_to_edge.max() <= 5  # only a band of ~parallax width along the vertical edges
++    assert revealed[:, 30:35].sum() >= 3 * 20 and revealed[:, 45:50].sum() >= 3 * 20
++    assert not revealed[:, 37:43].any()  # interior stays hidden
+diff --git a/tests/test_rubber_sheet.py b/tests/test_rubber_sheet.py
+new file mode 100644
+index 0000000..7f9d308
+--- /dev/null
++++ b/tests/test_rubber_sheet.py
+@@ -0,0 +1,54 @@
++import numpy as np
++
++from demo_steps.geometry import intrinsics, pixel_grid, project, unproject
++from demo_steps.rubber_sheet import cut_rubber_sheet, orbit_baseline, parallax_px
++
++W, H, F = 64, 48, 60.0
++K = intrinsics(F, W, H)
++
++
++def _two_layer_scene():
++    uv = pixel_grid(H, W)
++    z = np.where(uv[:, 0] < 32, 1.0, 3.0)
++    xyz = unproject(uv, z, K)
++    scales = np.full((len(uv), 3), 0.004)
++    # SHARP-style rubber sheet: Gaussians at intermediate depth spanning the seam
++    seam = pixel_grid(H, W)
++    seam = seam[(seam[:, 0] >= 31) & (seam[:, 0] <= 33)]
++    bxyz = unproject(seam, np.full(len(seam), 2.0), K)
++    bscl = np.full((len(seam), 3), 0.2)
++    return np.r_[xyz, bxyz], np.r_[scales, bscl], len(uv)
++
++
++def test_parallax_and_baseline():
++    assert np.isclose(parallax_px(1.0, 3.0, 60.0, 0.1), 60 * 0.1 * (1 - 1 / 3))
++    assert np.isclose(orbit_baseline(np.array([0, 0, 2.0]), 12.0), 2 * 2.0 * np.sin(np.radians(6)))
++
++
++def test_bridge_points_snap_to_foreground_and_are_capped():
++    xyz, scales, n_base = _two_layer_scene()
++    new_xyz, new_scales, cut = cut_rubber_sheet(xyz, scales, K, W, H, baseline=0.1, window=3, cap_px=2.0)
++    bridge = np.arange(n_base, len(xyz))
++    assert set(bridge).issubset(set(cut.tolist()))
++    assert np.allclose(new_xyz[bridge, 2], 1.0, atol=1e-6)
++    uv0, _ = project(xyz, K)
++    uv1, _ = project(new_xyz, K)
++    assert np.abs(uv1 - uv0).max() < 1e-6  # source view unchanged
++    assert (new_scales[bridge].max(axis=1) <= 2.0 * new_xyz[bridge, 2] / F + 1e-9).all()
++
++
++def test_points_away_from_discontinuity_untouched():
++    xyz, scales, n_base = _two_layer_scene()
++    new_xyz, new_scales, _ = cut_rubber_sheet(xyz, scales, K, W, H, baseline=0.1, window=3, cap_px=2.0)
++    u = project(xyz[:n_base], K)[0][:, 0]
++    far = (u < 26) | (u > 38)
++    assert np.array_equal(new_xyz[:n_base][far], xyz[:n_base][far])
++    assert np.array_equal(new_scales[:n_base][far], scales[:n_base][far])
++    bg = u >= 32  # background-side points are never pulled forward
++    assert np.array_equal(new_xyz[:n_base][bg], xyz[:n_base][bg])
++
++
++def test_small_parallax_means_no_cut():
++    xyz, scales, _ = _two_layer_scene()
++    new_xyz, _, cut = cut_rubber_sheet(xyz, scales, K, W, H, baseline=0.01, window=3, min_shift_px=1.0)
++    assert len(cut) == 0 and np.array_equal(new_xyz, xyz)  # shift 0.4 px < 1 px
+diff --git a/tests/test_scene_parse.py b/tests/test_scene_parse.py
+new file mode 100644
+index 0000000..190b414
+--- /dev/null
++++ b/tests/test_scene_parse.py
+@@ -0,0 +1,44 @@
++import numpy as np
++
++from demo_steps.scene_parse import SceneItem, SceneLayout, layout_from_json, layout_to_json, parse_layout_json, sanity_check
++
++REPLY = """Sure, here is the layout:
++```json
++{"items": [
++  {"label": "mug", "kind": "object", "shape": "cylinder", "upright": true, "box": [400, 300, 600, 700]},
++  {"label": "huge table", "kind": "object", "shape": "plane", "upright": false, "box": [0, 400, 1000, 1000]},
++  {"label": "night sky", "kind": "surface", "shape": "plane", "upright": false, "box": [0, 0, 1000, 300]}
++ ],
++ "edges": {"left": "more table", "right": "a wall", "top": "sky", "bottom": "table"},
++ "background": "wooden table in front of a white wall"}
++```"""
++
++
++def test_parse_reply_with_code_fence_and_normalised_boxes():
++    lay = parse_layout_json(REPLY, width=200, height=100)
++    assert [it.label for it in lay.items] == ["mug", "huge table", "night sky"]
++    assert lay.items[0].box == (80.0, 30.0, 120.0, 70.0)
++    assert lay.edges["right"] == "a wall" and "wooden" in lay.background
++
++
++def test_sanity_check_large_object_becomes_surface_and_sky_far():
++    lay = parse_layout_json(REPLY, width=200, height=100)
++    masks = [np.zeros((100, 200), bool) for _ in lay.items]
++    masks[0][30:70, 80:120] = True
++    masks[1][40:100, :] = True  # 60% of the frame
++    masks[2][:30, :] = True
++    lay2, masks2 = sanity_check(lay, masks, big_frac=0.5)
++    kinds = {it.label: it.kind for it in lay2.items}
++    assert kinds == {"mug": "object", "huge table": "surface", "night sky": "far"}
++
++
++def test_sanity_check_drops_empty_mask_and_bad_shape():
++    lay = SceneLayout(items=[SceneItem("ghost", "object", "disc", True, (0, 0, 1, 1)), SceneItem("x", "object", "blob", True, (0, 0, 5, 5))], edges={}, background="")
++    m = [np.zeros((10, 10), bool), np.ones((10, 10), bool) & (np.arange(10)[:, None] < 2)]
++    lay2, m2 = sanity_check(lay, m)
++    assert [it.label for it in lay2.items] == ["x"] and lay2.items[0].shape == "organic"
++
++
++def test_json_round_trip():
++    lay = parse_layout_json(REPLY, width=200, height=100)
++    assert layout_from_json(layout_to_json(lay)) == lay
+diff --git a/tests/test_shape_depth.py b/tests/test_shape_depth.py
+new file mode 100644
+index 0000000..955ca28
+--- /dev/null
++++ b/tests/test_shape_depth.py
+@@ -0,0 +1,108 @@
++import numpy as np
++
++from demo_steps.geometry import intrinsics, project
++from demo_steps.shape_depth import (
++    choose_normal,
++    disc_normal_candidates,
++    ellipse_conic,
++    fit_ellipse,
++    fit_plane_ransac,
++    plane_offset_for_normal,
++    push_to_far,
++    snap_to_plane_along_rays,
++)
++
++K = intrinsics(500.0, 640, 480)
++
++
++def _angle_deg(a, b):
++    a, b = a / np.linalg.norm(a), b / np.linalg.norm(b)
++    return np.degrees(np.arccos(np.clip(abs(a @ b), -1, 1)))
++
++
++def _circle(center, normal, radius, n=240):
++    normal = normal / np.linalg.norm(normal)
++    t1 = np.cross(normal, [1.0, 0.0, 0.0])
++    t1 /= np.linalg.norm(t1)
++    t2 = np.cross(normal, t1)
++    th = np.linspace(0, 2 * np.pi, n, endpoint=False)
++    return center + radius * (np.cos(th)[:, None] * t1 + np.sin(th)[:, None] * t2)
++
++
++def test_fit_ellipse_recovers_axis_aligned_ellipse():
++    th = np.linspace(0, 2 * np.pi, 100, endpoint=False)
++    uv = np.stack([320 + 80 * np.cos(th), 200 + 30 * np.sin(th)], axis=1)
++    e = fit_ellipse(uv)
++    assert abs(e.cx - 320) < 1e-6 and abs(e.cy - 200) < 1e-6
++    assert abs(max(e.a, e.b) - 80) < 1e-6 and abs(min(e.a, e.b) - 30) < 1e-6
++    C = ellipse_conic(e)
++    h = np.c_[uv, np.ones(len(uv))]
++    assert np.abs(np.einsum("ni,ij,nj->n", h, C, h)).max() < 1e-6
++
++
++def test_disc_normal_from_perspective_ellipse_within_2deg():
++    n_true = np.array([0.0, -0.8, -0.6])  # table-top disc seen from above, normal toward camera
++    pts = _circle(np.array([0.1, 0.15, 2.0]), n_true, 0.2)
++    uv, _ = project(pts, K)
++    cands = disc_normal_candidates(ellipse_conic(fit_ellipse(uv)), K)
++    assert min(_angle_deg(c, n_true) for c in cands) < 2.0
++    best = choose_normal(cands, prior=np.array([0.0, -1.0, 0.0]))  # upright: normal close to "up"
++    assert _angle_deg(best, n_true) < 2.0
++
++
++def test_ransac_plane_with_30pct_outliers():
++    rng = np.random.default_rng(0)
++    n = np.array([0.1, -0.9, -0.3])
++    n /= np.linalg.norm(n)
++    d = 1.5
++    xy = rng.uniform(-1, 1, size=(700, 2))
++    z = -(d + n[0] * xy[:, 0] + n[1] * xy[:, 1]) / n[2]
++    inl = np.c_[xy, z]
++    out = rng.uniform(-1, 4, size=(300, 3))
++    normal, off, mask = fit_plane_ransac(np.r_[inl, out], thresh=0.01, iters=400, seed=1)
++    assert _angle_deg(normal, n) < 0.5
++    assert mask[:700].mean() > 0.99 and mask[700:].mean() < 0.1
++    assert abs(abs(off) - d) < 1e-2
++
++
++def test_snap_to_plane_keeps_source_view_pixels():
++    rng = np.random.default_rng(2)
++    n = np.array([0.0, -0.8, -0.6])
++    uv = rng.uniform([100, 100], [500, 400], size=(500, 2))
++    noisy_z = rng.uniform(2.0, 2.6, size=500)
++    from demo_steps.geometry import unproject
++
++    xyz = unproject(uv, noisy_z, K)
++    scales = np.full((500, 3), 0.01)
++    d = plane_offset_for_normal(xyz, n)
++    new_xyz, new_scales, ratio = snap_to_plane_along_rays(xyz, scales, n, d, max_rel_change=1.0)
++    uv2, _ = project(new_xyz, K)
++    assert np.abs(uv2 - uv).max() < 1e-4
++    assert np.abs(new_xyz @ (n / np.linalg.norm(n)) + d).max() < 1e-9
++    # Gaussian sizes follow depth so the pixel footprint is unchanged
++    assert np.allclose(new_scales[:, 0] / new_xyz[:, 2], scales[:, 0] / xyz[:, 2])
++
++
++def test_snap_respects_max_relative_change():
++    xyz = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 4.0]])
++    n = np.array([0.0, 0.0, -1.0])
++    new_xyz, _, ratio = snap_to_plane_along_rays(xyz, np.ones((2, 3)), n, 2.0, max_rel_change=0.5)
++    # plane z=2: first point would move 100% (> 50%) so it stays; second moves 50% -> allowed
++    assert np.allclose(new_xyz[0], xyz[0]) and np.allclose(new_xyz[1], [0, 0, 2.0])
++
++
++def test_far_field_keeps_pixels_and_has_tiny_parallax():
++    rng = np.random.default_rng(3)
++    from demo_steps.geometry import unproject
++
++    uv = rng.uniform([0, 0], [640, 100], size=(200, 2))
++    xyz = unproject(uv, rng.uniform(3, 6, size=200), K)
++    scales = np.full((200, 3), 0.02)
++    far_xyz, far_scales = push_to_far(xyz, scales, far_depth=500.0)
++    uv2, z2 = project(far_xyz, K)
++    assert np.abs(uv2 - uv).max() < 1e-6 and np.allclose(z2, 500.0)
++    w2c = np.eye(4)
++    w2c[0, 3] = -0.2  # camera moved 0.2 to the right
++    uv3, _ = project(far_xyz, K, w2c)
++    assert np.abs(uv3 - uv2).max() < 0.5
++    assert np.allclose(far_scales[:, 0] / 500.0, scales[:, 0] / xyz[:, 2])
+-- 
+2.43.0
+

@@ -106,3 +106,13 @@ def test_far_field_keeps_pixels_and_has_tiny_parallax():
     uv3, _ = project(far_xyz, K, w2c)
     assert np.abs(uv3 - uv2).max() < 0.5
     assert np.allclose(far_scales[:, 0] / 500.0, scales[:, 0] / xyz[:, 2])
+
+
+def test_fit_plane_ransac_many_points_no_n_by_n_alloc():
+    # Real scenes give ~200k table points; a full SVD would allocate an N x N matrix (hundreds of GiB).
+    rng = np.random.default_rng(0)
+    xy = rng.uniform(-1, 1, (200_000, 2))
+    pts = np.c_[xy, 0.5 * xy[:, 0] + 2.0 + rng.normal(0, 1e-3, len(xy))]
+    normal, _, mask = fit_plane_ransac(pts, thresh=0.01, iters=50, seed=0)
+    n = np.array([0.5, 0.0, -1.0]) / np.sqrt(1.25)
+    assert abs(abs(normal @ n) - 1) < 1e-4 and mask.mean() > 0.99

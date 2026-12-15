@@ -127,6 +127,15 @@ class FluxCanvasBackend:
 
         if self.pipe is None:
             self.pipe = FluxFillPipeline.from_pretrained(self.model_id, torch_dtype=torch.bfloat16)
+            if torch.cuda.is_available():
+                total = torch.cuda.get_device_properties(0).total_memory / 2**30
+                used = torch.cuda.memory_allocated() / 2**30
+                # The 12B transformer is ~24 GB in bf16, so model offload alone cannot fit it on a 16 GB card:
+                # store weights in fp8 (~12 GB) and upcast each layer to bf16 for compute.
+                fp8 = total < 28
+                if fp8:
+                    self.pipe.transformer.enable_layerwise_casting(storage_dtype=torch.float8_e4m3fn, compute_dtype=torch.bfloat16)
+                LOGGER.info("[FLUX] GPU %.1f GiB, 已佔用 %.1f GiB；transformer 權重 %s", total, used, "fp8 存放" if fp8 else "bf16")
             self.pipe.enable_model_cpu_offload()
         h, w = rgb_u8.shape[:2]
         s = min(1.0, self.max_side / max(w, h))
