@@ -1,0 +1,12 @@
+# 模型權重與第三方原始碼（依 README 自行下載）
+checkpoints/
+third_party/
+# 執行時產生的資料
+data/
+work/
+outputs/*
+!outputs/placeholder.txt
+input_photos/*
+!input_photos/placeholder.txt
+__pycache__/
+*.pyc
