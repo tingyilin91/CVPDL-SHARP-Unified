@@ -7,15 +7,19 @@ import functools
 import click
 
 from .core import LayeredConfig
-from .layered_pipeline import DemoModelConfig
+from .config import DemoModelConfig
+from .vram import FLUX_QUANT_CHOICES
 
 _OPTS = [
     click.option("--bg-mode", type=click.Choice(["recursive", "layered"]), default="recursive", show_default=True,
                  help="recursive: 現有 Stage 2（補圖後重跑 SHARP）；layered: demo 第 2-8 步（補出像素取後方深度）"),
-    click.option("--preset", type=click.Choice(["none", "demo"]), default="none", show_default=True,
-                 help="demo = --no-fg --bg-mode layered --orbit-deg 12 --demo-yaw-range 12（明確給的參數優先）"),
+    click.option("--preset", type=click.Choice(["none", "demo", "demo-8gb"]), default="none", show_default=True,
+                 help="demo = --no-fg --bg-mode layered --orbit-deg 12 --demo-yaw-range 12；"
+                      "demo-8gb 另加 --vlm-quant 4bit --flux-max-side 768（8 GB 顯卡）。明確給的參數優先"),
     click.option("--parse", "parse_mode", type=click.Choice(["vlm", "rembg"]), default="vlm", show_default=True, help="第 2 步：Qwen+SAM 或 rembg 單一前景"),
     click.option("--vlm-model", type=str, default="Qwen/Qwen3.5-4B", show_default=True),
+    click.option("--vlm-quant", type=click.Choice(["none", "4bit"]), default="none", show_default=True, help="Qwen 權重 4-bit（bitsandbytes NF4，約 3.5 GB）"),
+    click.option("--vlm-thinking/--no-vlm-thinking", default=False, show_default=True, help="讓 Qwen3.5 先推理再回答（慢）"),
     click.option("--sam-model", type=str, default="facebook/sam2.1-hiera-large", show_default=True),
     click.option("--reparse", is_flag=True, help="忽略 scene_layout.json 快取重新讀圖"),
     click.option("--shape-depth/--no-shape-depth", default=True, show_default=True, help="第 3 步：依形狀修深度"),
@@ -28,6 +32,10 @@ _OPTS = [
     click.option("--outpaint/--no-outpaint", default=True, show_default=True, help="第 6-8 步：畫框外（A 版）"),
     click.option("--flux-seeds", type=str, default="0,1", show_default=True, help="第 7 步：亂數種子，依接縫挑最好的"),
     click.option("--flux-model", type=str, default="black-forest-labs/FLUX.1-Fill-dev", show_default=True),
+    click.option("--flux-quant", type=click.Choice(list(FLUX_QUANT_CHOICES)), default="auto", show_default=True,
+                 help="FLUX transformer 權重：auto 依剩餘顯存挑 bf16/Q8_0/Q5_K_S/Q4_K_S/Q3_K_S（GGUF）"),
+    click.option("--flux-max-side", type=int, default=1024, show_default=True, help="FLUX 畫布長邊（顯存與時間約隨面積）"),
+    click.option("--offload-sharp/--keep-sharp", default=True, show_default=True, help="layered 前把 SHARP 移回 CPU"),
     click.option("--flux-steps", type=int, default=28, show_default=True),
     click.option("--flux-guidance", type=float, default=30.0, show_default=True),
     click.option("--prefill", type=click.Choice(["lama", "telea"]), default="lama", show_default=True),
@@ -36,8 +44,8 @@ _OPTS = [
 ]
 
 DEMO_KEYS = [
-    "bg_mode", "preset", "parse_mode", "vlm_model", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
-    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "flux_seeds", "flux_model", "flux_steps",
+    "bg_mode", "preset", "parse_mode", "vlm_model", "vlm_quant", "vlm_thinking", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
+    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
     "flux_guidance", "prefill", "gen_color_fix", "depth_prior",
 ]
 
@@ -67,8 +75,13 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
     mcfg = DemoModelConfig(
         parse=d["parse_mode"],
         vlm_model=d["vlm_model"],
+        vlm_quant=d["vlm_quant"],
+        vlm_thinking=d["vlm_thinking"],
         sam_model=d["sam_model"],
         flux_model=d["flux_model"],
+        flux_quant=d["flux_quant"],
+        flux_max_side=d["flux_max_side"],
+        offload_sharp=d["offload_sharp"],
         flux_steps=d["flux_steps"],
         flux_guidance=d["flux_guidance"],
         prefill=d["prefill"],
@@ -78,13 +91,20 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
     return cfg, mcfg
 
 
+PRESETS = {
+    "demo": dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0),
+    "demo-8gb": dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0,
+                     vlm_quant="4bit", vlm_thinking=False, flux_quant="auto", flux_max_side=768, offload_sharp=True),
+}
+
+
 def apply_preset(ctx: click.Context, kwargs: dict) -> dict:
-    """--preset demo fills defaults the user did not set explicitly."""
-    if kwargs.get("preset") != "demo":
+    """--preset fills values the user did not set explicitly on the command line."""
+    preset = PRESETS.get(kwargs.get("preset"))
+    if not preset:
         return kwargs
     src = click.core.ParameterSource
-    defaults = dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0)
-    for k, v in defaults.items():
+    for k, v in preset.items():
         if k in kwargs and ctx.get_parameter_source(k) in (src.DEFAULT, None):
             kwargs[k] = v
     return kwargs

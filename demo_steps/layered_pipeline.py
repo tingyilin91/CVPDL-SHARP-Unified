@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +16,7 @@ import torch
 
 from . import TAG_G0
 from .canvas_inpaint import CanvasCompleter
+from .config import DemoModelConfig  # noqa: F401  (re-exported)
 from .core import LayeredConfig, SceneArrays, run_layered_core
 from .layer_lift import srgb_to_linear
 from .models import (
@@ -28,28 +28,24 @@ from .models import (
     make_prefill,
     rembg_layout,
 )
-from .scene_parse import SceneLayout, layout_from_json, layout_to_json, sanity_check, union_mask
+from .scene_parse import SceneLayout, layout_from_json, layout_to_json, parse_layout_json, sanity_check, union_mask
+from .vram import GpuSlot, MemoryLog, torch_memory
 
 LOGGER = logging.getLogger(__name__)
 
 
-@dataclass
-class DemoModelConfig:
-    parse: str = "vlm"  # vlm | rembg
-    vlm_model: str = "Qwen/Qwen3.5-4B"
-    sam_model: str = "facebook/sam2.1-hiera-large"
-    flux_model: str = "black-forest-labs/FLUX.1-Fill-dev"
-    flux_steps: int = 28
-    flux_guidance: float = 30.0
-    prefill: str = "lama"  # lama | telea
-    gravity: str = "geocalib"  # geocalib | camera
-    depth_prior: bool = True
-    depth_prior_model: str = "depth-anything/Depth-Anything-V2-Small-hf"
-    extra: dict = field(default_factory=dict)
-
-
-def parse_scene(rgb_u8: np.ndarray, out_dir: Path, mcfg: DemoModelConfig, object_mask: np.ndarray | None = None, reparse: bool = False):
+def parse_scene(
+    rgb_u8: np.ndarray,
+    out_dir: Path,
+    mcfg: DemoModelConfig,
+    object_mask: np.ndarray | None = None,
+    reparse: bool = False,
+    slot: GpuSlot | None = None,
+    memlog: MemoryLog | None = None,
+):
     """Step 2 with a cache: out_dir/scene_layout.json + scene_masks.npz (hand-editable)."""
+    slot = slot or GpuSlot()
+    memlog = memlog or MemoryLog(None)
     lay_p, mask_p = out_dir / "scene_layout.json", out_dir / "scene_masks.npz"
     if lay_p.exists() and mask_p.exists() and not reparse:
         layout = layout_from_json(lay_p.read_text(encoding="utf-8"))
@@ -57,18 +53,22 @@ def parse_scene(rgb_u8: np.ndarray, out_dir: Path, mcfg: DemoModelConfig, object
         masks = [npz[f"m{i}"] for i in range(len(layout.items))]
         LOGGER.info("[Step 2] 使用快取的場景標註: %s", lay_p)
         return layout, masks
+    out_dir.mkdir(parents=True, exist_ok=True)
     if mcfg.parse == "vlm":
-        parser = QwenLayoutParser(mcfg.vlm_model)
-        layout, raw = parser.parse(rgb_u8)
-        parser.unload()
-        (out_dir / "vlm_reply.txt").write_text(raw, encoding="utf-8")
-        seg = Sam2Segmenter(mcfg.sam_model)
-        masks = seg.segment(rgb_u8, [it.box for it in layout.items]) if layout.items else []
-        seg.unload()
+        parser = slot.acquire("qwen", QwenLayoutParser(mcfg.vlm_model, quant=mcfg.vlm_quant, thinking=mcfg.vlm_thinking))
+        with memlog.step("step2_qwen"):
+            raw = parser.describe(rgb_u8)
+        slot.release()
+        (out_dir / "vlm_reply.txt").write_text(raw, encoding="utf-8")  # kept even if parsing fails
+        h, w = rgb_u8.shape[:2]
+        layout = parse_layout_json(raw, w, h)
+        seg = slot.acquire("sam2", Sam2Segmenter(mcfg.sam_model))
+        with memlog.step("step2_sam"):
+            masks = seg.segment(rgb_u8, [it.box for it in layout.items]) if layout.items else []
+        slot.release()
     else:
         layout, masks = rembg_layout(rgb_u8, object_mask)
     layout, masks = sanity_check(layout, masks)
-    out_dir.mkdir(parents=True, exist_ok=True)
     lay_p.write_text(layout_to_json(layout), encoding="utf-8")
     np.savez_compressed(mask_p, **{f"m{i}": m for i, m in enumerate(masks)})
     return layout, masks
@@ -120,17 +120,20 @@ def run_layered_completion(
     if rgb0.shape[:2] != (H, W):
         rgb0 = cv2.resize(rgb0, (W, H), interpolation=cv2.INTER_AREA)
     t0 = time.time()
+    slot, memlog = GpuSlot(), MemoryLog(torch_memory())
+    LOGGER.info("[VRAM] layered 開始時剩餘 %s GB", None if memlog.free_gb() is None else round(memlog.free_gb(), 2))
 
     # Step 2
-    layout, masks = parse_scene(rgb0, output_dir, mcfg, object_mask=object_mask_np, reparse=reparse)
+    layout, masks = parse_scene(rgb0, output_dir, mcfg, object_mask=object_mask_np, reparse=reparse, slot=slot, memlog=memlog)
     LOGGER.info("[Step 2] %d 個標籤: %s", len(layout.items), [(i.label, i.kind, i.shape) for i in layout.items])
 
     # Gravity (extras)
     gravity = None
     if mcfg.gravity == "geocalib":
-        est = GeoCalibEstimator()
-        gravity, f_geo = est.estimate(rgb0)
-        est.unload()
+        est = slot.acquire("geocalib", GeoCalibEstimator())
+        with memlog.step("geocalib"):
+            gravity, f_geo = est.estimate(rgb0)
+        slot.release()
         LOGGER.info("[GeoCalib] gravity=%s f=%s (EXIF/meta f=%.1f)", gravity, f_geo, f_px)
 
     # Step 4 pivot: on the subject
@@ -143,20 +146,46 @@ def run_layered_completion(
     sc = _to_arrays(g_in, f_px, W, H, meta.color_space)
     tags = np.zeros(len(sc.means), dtype=np.int64) if base_tags is None else base_tags.detach().cpu().numpy().astype(np.int64)
 
-    flux = FluxCanvasBackend(mcfg.flux_model, mcfg.flux_steps, mcfg.flux_guidance)
-    completer = CanvasCompleter(backend=flux, seeds=cfg.seeds, prefill=make_prefill(mcfg.prefill), color_fix=cfg.gen_color_fix)
-    prior = DepthAnythingPrior(mcfg.depth_prior_model) if mcfg.depth_prior else None
+    flux = FluxCanvasBackend(
+        mcfg.flux_model, mcfg.flux_steps, mcfg.flux_guidance, max_side=mcfg.flux_max_side, quant=mcfg.flux_quant, gguf_repo=mcfg.flux_gguf_repo
+    )
+
+    class _FluxOnSlot:
+        """FLUX through the slot (nothing else on the GPU), peak memory logged per generation."""
+
+        def prepare(self, prompts):
+            slot.release()  # T5 runs on the CPU; free the GPU before the transformer loads
+            flux.prepare(prompts)
+
+        def __call__(self, rgb, mask, prompt, seed):
+            slot.acquire("flux", flux)
+            with memlog.step("step7_flux"):
+                return flux(rgb, mask, prompt, seed)
+
+    completer = CanvasCompleter(backend=_FluxOnSlot(), seeds=cfg.seeds, prefill=make_prefill(mcfg.prefill), color_fix=cfg.gen_color_fix)
+    prior_fn = None
+    if mcfg.depth_prior:
+        prior = DepthAnythingPrior(mcfg.depth_prior_model)
+
+        def prior_fn(img):
+            slot.acquire("depth_anything", prior)
+            with memlog.step("depth_prior"):
+                return prior(img)
 
     def dedup_fn(existing, cand, min_dist):
         keep = deduplicate_points(torch.from_numpy(existing).float(), torch.from_numpy(cand).float(), min_dist)
         return keep.cpu().numpy()
 
-    res = run_layered_core(
-        sc, rgb0, layout, masks, completer, pivot.detach().cpu().numpy().astype(np.float64), gravity, cfg, tags, prior_fn=prior, dedup_fn=dedup_fn
-    )
-    flux.unload()
-    if prior is not None:
-        prior.unload()
+    try:
+        res = run_layered_core(
+            sc, rgb0, layout, masks, completer, pivot.detach().cpu().numpy().astype(np.float64), gravity, cfg, tags, prior_fn=prior_fn, dedup_fn=dedup_fn
+        )
+    finally:
+        slot.release()
+        (output_dir / "vram_report.json").write_text(
+            json.dumps(dict(peak_gb=memlog.as_dict(), failed_step=memlog.failed, flux=flux.choice, gpu_events=slot.events), indent=2),
+            encoding="utf-8",
+        )
 
     for name, img in res.images.items():
         arr = img.astype(np.uint8) * 255 if img.dtype == bool else img
@@ -166,6 +195,7 @@ def run_layered_completion(
 
     g_final = _from_arrays(g_in, res.scene, meta.color_space, device)
     report = dict(res.report, layout=json.loads(layout_to_json(layout)), seconds_total=round(time.time() - t0, 2))
+    report["vram"] = dict(peak_gb=memlog.as_dict(), flux=flux.choice, gpu_events=slot.events)
     report["tag_counts"] = {int(k): int(v) for k, v in zip(*np.unique(res.tags, return_counts=True))}
     (output_dir / "layered_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False, default=float), encoding="utf-8")
     return g_final, torch.from_numpy(res.tags).to(device), pivot, report

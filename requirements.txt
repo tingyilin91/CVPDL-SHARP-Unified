@@ -12,7 +12,7 @@ imageio-ffmpeg>=0.4.9
 piq>=0.8.0
 
 # Stage 1: Foreground 360° side completion (sharp-side-completion / Zero123++ v1.2)
-diffusers>=0.30
+diffusers>=0.32          # FluxFillPipeline + GGUF need 0.32+
 transformers>=4.40
 accelerate>=0.30
 rembg>=2.0.50
@@ -21,3 +21,13 @@ onnxruntime>=1.17
 # Stage 2: 2D background inpainting backends (install the one(s) you use):
 # simple-lama-inpainting   # recommended fast automatic backend for Stage 2 pure background (--inpaint-backend lama)
 # google-genai             # optional Gemini Image Editing API (--inpaint-backend gemini)
+
+# SHARP_DEMO layered steps (--bg-mode layered / --preset demo, demo-8gb)
+huggingface_hub>=0.23
+gguf>=0.10            # FLUX.1 Fill GGUF transformer (Q8_0..Q3_K_S) for 8-16 GB GPUs
+bitsandbytes>=0.45    # --vlm-quant 4bit (Qwen3.5 NF4)
+sentencepiece         # FLUX T5 tokenizer
+protobuf
+# sam2                  # SAM 2.1: pip install git+https://github.com/facebookresearch/sam2.git
+# geocalib              # optional gravity: pip install git+https://github.com/cvg/GeoCalib.git
+# simple-lama-inpainting

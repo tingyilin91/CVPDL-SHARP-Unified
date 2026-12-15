@@ -106,3 +106,14 @@ def test_far_field_keeps_pixels_and_has_tiny_parallax():
     uv3, _ = project(far_xyz, K, w2c)
     assert np.abs(uv3 - uv2).max() < 0.5
     assert np.allclose(far_scales[:, 0] / 500.0, scales[:, 0] / xyz[:, 2])
+
+
+def test_plane_fit_many_points_does_not_build_n_by_n():
+    # 5070 Ti run: 188k table points made svd allocate an N x N matrix (263 GiB).
+    rng = np.random.default_rng(0)
+    n = 200_000
+    xy = rng.uniform(-1, 1, size=(n, 2))
+    pts = np.c_[xy[:, 0], np.full(n, 0.5), 2.0 + xy[:, 1]] + rng.normal(0, 1e-3, size=(n, 3))
+    nrm, d, inl = fit_plane_ransac(pts, thresh=0.01, iters=20)
+    assert abs(abs(nrm[1]) - 1.0) < 1e-3
+    assert inl.mean() > 0.99

@@ -42,3 +42,18 @@ def test_sanity_check_drops_empty_mask_and_bad_shape():
 def test_json_round_trip():
     lay = parse_layout_json(REPLY, width=200, height=100)
     assert layout_from_json(layout_to_json(lay)) == lay
+
+
+def test_parse_reply_with_thinking_and_duplicate_json():
+    # Qwen3.5 on James's 5070 Ti: reasoning, then </think>, then the same JSON twice.
+    one = '{"items": [{"label": "cup", "kind": "object", "shape": "cylinder", "upright": true, "box": [100, 200, 300, 600]}], "edges": {"left": "wall"}, "background": "kitchen"}'
+    text = 'The user wants a layout. I think {"draft": 1} is wrong.\n</think>\n\n```json\n' + one + "\n```\n" + one + "\n"
+    lay = parse_layout_json(text, 1000, 1000)
+    assert [i.label for i in lay.items] == ["cup"]
+    assert lay.background == "kitchen"
+
+
+def test_parse_prefers_object_with_items():
+    text = '{"note": "x"}\n{"items": [{"label": "table", "kind": "surface", "shape": "plane", "box": [0, 500, 1000, 1000]}]}'
+    lay = parse_layout_json(text, 100, 100)
+    assert [i.label for i in lay.items] == ["table"]

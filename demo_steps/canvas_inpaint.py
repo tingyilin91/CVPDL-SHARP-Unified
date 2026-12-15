@@ -89,6 +89,11 @@ class CanvasCompleter:
         self.color_fix = color_fix
         self.band = band
 
+    def prepare(self, prompts: list[str]) -> None:
+        """Tell the backend every prompt up front (FLUX encodes them once with T5 on the CPU)."""
+        if hasattr(self.backend, "prepare"):
+            self.backend.prepare(prompts)
+
     def complete(self, rgb: np.ndarray, mask: np.ndarray, prompt: str) -> tuple[np.ndarray, dict]:
         m = mask.astype(bool)
         base = self.prefill(rgb, m) if self.prefill is not None else rgb
