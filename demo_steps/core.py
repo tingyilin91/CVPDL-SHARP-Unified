@@ -255,7 +255,13 @@ def run_layered_core(
     med_depth = float(np.median(scene.means[near, 2][scene.means[near, 2] > 0]))
     min_dist = cfg.dedup_ratio * med_depth
     prompt = layout.background or "the background scene, photorealistic, matching lighting"
+    edges = "; ".join(f"{k}: {v}" for k, v in layout.edges.items() if v)
+    prompt_a = prompt + (f". Beyond the frame: {edges}" if edges else "")
     n_before = len(scene.means)
+    if completer is not None:
+        wanted = ([prompt] if revealed.any() else []) + ([prompt_a] if any(margins.values()) else [])
+        if wanted:
+            completer.prepare(list(dict.fromkeys(wanted)))
     if completer is not None and revealed.any():
         img_b, info_b = completer.complete(rgb_u8, obj, prompt)
         images["inpaint_B_object_removed"] = img_b
@@ -265,8 +271,7 @@ def run_layered_core(
         rep["layer_B"] = dict(info_b, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()))
     if completer is not None and any(margins.values()):
         canvas, cmask = make_outpaint_canvas(rgb_u8, margins)
-        edges = "; ".join(f"{k}: {v}" for k, v in layout.edges.items() if v)
-        img_a, info_a = completer.complete(canvas, cmask, prompt + (f". Beyond the frame: {edges}" if edges else ""))
+        img_a, info_a = completer.complete(canvas, cmask, prompt_a)
         images["inpaint_A_outpaint"] = img_a
         prior = prior_fn(img_a) if prior_fn is not None else None
         depth_all = zbuffer_depth(scene.means[: n_before], K, W, H)  # includes the far field

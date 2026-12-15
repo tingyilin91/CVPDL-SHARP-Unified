@@ -44,7 +44,7 @@ from remote_zip import RemoteSplitZip
 from run_multiview_pipeline import _load_sharp_predictor, run_multiview_pipeline
 from run_unified_pipeline import run_unified_pipeline
 from run_multiview_pipeline import _estimate_scene_pivot
-from demo_steps.cli import build_configs, demo_options, pop_demo_kwargs
+from demo_steps.cli import apply_preset, build_configs, demo_options, pop_demo_kwargs
 
 LOGGER = logging.getLogger(__name__)
 
@@ -90,7 +90,9 @@ LOGGER = logging.getLogger(__name__)
 @click.option("--methods", type=str, default="sharp,fg_only,bg_only,unified", show_default=True,
               help="逗號分隔，可選 sharp,fg_only,bg_only,unified,demo（demo = layered 第 2-8 步、不跑 Stage 1）")
 @demo_options
+@click.pass_context
 def main(
+    ctx: click.Context,
     sharp_ckpt: Path | None,
     output_dir: Path,
     data_dir: Path,
@@ -144,7 +146,9 @@ def main(
     sharp_net, sharp_predictor = _load_sharp_predictor(sharp_ckpt, device, use_fp16=True)
     yaws = [float(x.strip()) for x in orbit_yaws.split(",") if x.strip()]
 
-    demo_kw = pop_demo_kwargs(demo_kw)
+    pre = apply_preset(ctx, dict(demo_kw, demo_yaw_range=demo_yaw_range))  # e.g. --preset demo-8gb for the demo column
+    demo_yaw_range = pre.pop("demo_yaw_range")
+    demo_kw = pop_demo_kwargs(pre)
     layered_cfg, model_cfg = build_configs(demo_kw)
     angles = [float(a) for a in target_angles.split(",") if a.strip()]
     method_order = [m.strip() for m in methods.split(",") if m.strip()]

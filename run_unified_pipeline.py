@@ -149,6 +149,10 @@ def run_unified_pipeline(
         LOGGER.info("========== [Stage 2 layered] SHARP_DEMO steps 2-8 (parse, shape depth, ±%.0f° path, rubber sheet, reveal, FLUX canvas, back-layer lift) ==========",
                     (layered_cfg or LayeredConfig()).orbit_deg)
         t_bg = time.time()
+        if (model_cfg or DemoModelConfig()).offload_sharp and sharp_net is not None:
+            sharp_net.to("cpu")  # layered steps never call SHARP again; give the GPU to Qwen/SAM/FLUX
+            torch.cuda.empty_cache()
+            LOGGER.info("[VRAM] SHARP 已移到 CPU，剩餘顯存 %.2f GB", torch.cuda.mem_get_info()[0] / 2**30)
         g_final, _tags, pivot_l, layered_report = run_layered_completion(
             g_in=g_stage1,
             meta=meta,
@@ -161,6 +165,8 @@ def run_unified_pipeline(
             pivot_override=pivot_override,
             reparse=reparse,
         )
+        if (model_cfg or DemoModelConfig()).offload_sharp and sharp_net is not None:
+            sharp_net.to(g0.mean_vectors.device)  # back for the next image (eval loops over scenes)
         if pivot_override is None:
             pivot_override = pivot_l
         timings["stage2_layered"] = round(time.time() - t_bg, 2)
@@ -386,7 +392,11 @@ def main(
         LOGGER.info("已載入快取的 Stage 0 SHARP .ply: %s", base_ply)
     else:
         LOGGER.info("[Stage 0] 推論原始 SHARP 場景: %s (%dx%d, f_px=%.1f)", image.name, w0, h0, f0)
+        torch.cuda.reset_peak_memory_stats()
         g0 = predict_image(sharp_predictor, rgb0, f0, device)
+        peak0 = torch.cuda.max_memory_allocated() / 2**30
+        LOGGER.info("[VRAM] Stage 0 SHARP 峰值 %.2f GB", peak0)
+        (output_dir / "stage0_vram.json").write_text(json.dumps({"stage0_sharp_peak_gb": round(peak0, 2)}), encoding="utf-8")
         save_ply(g0.to("cpu"), f0, (h0, w0), base_ply)
         _, meta = load_ply(base_ply)
 

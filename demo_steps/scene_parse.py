@@ -48,27 +48,29 @@ class SceneLayout:
 
 
 def _extract_json(text: str) -> dict:
-    """First complete JSON object in the reply (after any reasoning block), preferring one with "items".
+    """First complete JSON object after the model's reasoning; prefer one with "items".
 
-    Thinking models (e.g. Qwen3.5) emit reasoning + `</think>` and may repeat the JSON answer, so a
-    first-"{"-to-last-"}" slice is not valid JSON.
+    Qwen3.5 may print its reasoning, then `</think>`, then the answer (sometimes twice).
     """
-    t = text.rsplit("</think>", 1)[-1]
+    t = text.rsplit("</think>", 1)[-1] if "</think>" in text else text
     t = re.sub(r"```(?:json)?", "", t)
     dec = json.JSONDecoder()
-    first = None
-    for m in re.finditer(r"\{", t):
+    found = []
+    i = t.find("{")
+    while i != -1:
         try:
-            obj, _ = dec.raw_decode(t, m.start())
+            obj, end = dec.raw_decode(t, i)
         except json.JSONDecodeError:
+            i = t.find("{", i + 1)
             continue
         if isinstance(obj, dict):
+            found.append(obj)
             if "items" in obj:
                 return obj
-            first = first if first is not None else obj
-    if first is None:
-        raise ValueError("no JSON object in VLM reply")
-    return first
+        i = t.find("{", end)
+    if found:
+        return found[0]
+    raise ValueError("no JSON object in the VLM reply")
 
 
 def parse_layout_json(text: str, width: int, height: int, box_scale: float = 1000.0) -> SceneLayout:

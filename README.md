@@ -42,6 +42,7 @@ flowchart LR
 
 ```bash
 python run_unified_pipeline.py --image photo.jpg --preset demo -o outputs/photo_demo
+python run_unified_pipeline.py --image photo.jpg --preset demo-8gb -o outputs/photo_8gb   # 8 GB 顯卡
 python -m pytest tests -q   # CPU 單元測試
 ```
 

@@ -99,3 +99,30 @@ def test_grid_dedup_drops_near_duplicates():
     ex = np.array([[0.0, 0.0, 1.0]])
     cand = np.array([[0.001, 0.0, 1.0], [5.0, 5.0, 5.0]])
     assert grid_dedup(ex, cand, 0.01).tolist() == [False, True]
+
+
+class _RecordingFlux:
+    """Records the order of calls: all prompts must be known before the first generation,
+    so T5 can encode them on the CPU once and be freed before FLUX's transformer loads."""
+
+    def __init__(self):
+        self.calls = []
+
+    def prepare(self, prompts):
+        self.calls.append(("prepare", tuple(prompts)))
+
+    def __call__(self, rgb, mask, prompt, seed):
+        self.calls.append(("gen", prompt))
+        return _fake_flux(rgb, mask, prompt, seed)
+
+
+def test_prompts_prepared_before_first_generation():
+    scene, layout, masks = _fake_sharp_scene()
+    rgb = np.full((H, W, 3), 90, np.uint8)
+    flux = _RecordingFlux()
+    completer = CanvasCompleter(backend=flux, seeds=(0, 1), prefill=None)
+    run_layered_core(scene, rgb, layout, masks, completer, np.array([0.0, 0.0, 1.8]), gravity=None, cfg=LayeredConfig(), dedup_fn=grid_dedup)
+    assert flux.calls[0][0] == "prepare"
+    gen_prompts = {p for kind, p in flux.calls if kind == "gen"}
+    assert gen_prompts == set(flux.calls[0][1]) and len(gen_prompts) == 2
+    assert [k for k, _ in flux.calls].count("prepare") == 1
