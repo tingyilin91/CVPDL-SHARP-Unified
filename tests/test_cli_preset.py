@@ -47,3 +47,10 @@ def test_no_preset_defaults():
     s = _run([])
     assert s["pre"]["bg_mode"] == "recursive"
     assert s["mcfg"].flux_quant == "auto"
+
+
+def test_hole_fix_defaults_and_ablation_switches():
+    s = _run(["--preset", "demo-8gb"])
+    assert s["cfg"].dedup_generated is False and s["cfg"].edge_band is True
+    s = _run(["--preset", "demo-8gb", "--dedup-generated", "--no-edge-band"])
+    assert s["cfg"].dedup_generated is True and s["cfg"].edge_band is False

@@ -30,6 +30,9 @@ _OPTS = [
     click.option("--cut-rubber-sheet/--no-cut-rubber-sheet", default=True, show_default=True, help="第 5 步"),
     click.option("--back-layer/--no-back-layer", default=True, show_default=True, help="第 6-8 步：物體背後（B 版）"),
     click.option("--outpaint/--no-outpaint", default=True, show_default=True, help="第 6-8 步：畫框外（A 版）"),
+    click.option("--edge-band/--no-edge-band", default=True, show_default=True, help="第 6 步：非物件的深度斷層後方也補（不只物件遮罩）"),
+    click.option("--dedup-generated/--no-dedup-generated", default=False, show_default=True,
+                 help="第 8 步：生成點和 SHARP 點做 3%% 去重（消融用；開了會在邊緣破洞）"),
     click.option("--flux-seeds", type=str, default="0,1", show_default=True, help="第 7 步：亂數種子，依接縫挑最好的"),
     click.option("--flux-model", type=str, default="black-forest-labs/FLUX.1-Fill-dev", show_default=True),
     click.option("--flux-quant", type=click.Choice(list(FLUX_QUANT_CHOICES)), default="auto", show_default=True,
@@ -45,7 +48,7 @@ _OPTS = [
 
 DEMO_KEYS = [
     "bg_mode", "preset", "parse_mode", "vlm_model", "vlm_quant", "vlm_thinking", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
-    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
+    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
     "flux_guidance", "prefill", "gen_color_fix", "depth_prior",
 ]
 
@@ -69,6 +72,8 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
         cut_rubber_sheet=d["cut_rubber_sheet"],
         back_layer=d["back_layer"],
         outpaint=d["outpaint"],
+        edge_band=d.get("edge_band", True),
+        dedup_generated=d.get("dedup_generated", False),
         seeds=tuple(int(s) for s in str(d["flux_seeds"]).split(",") if s.strip()),
         gen_color_fix=d["gen_color_fix"],
     )

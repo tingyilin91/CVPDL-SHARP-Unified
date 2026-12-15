@@ -12,11 +12,11 @@ from typing import Callable
 import numpy as np
 
 from . import TAG_FAR_FIELD, TAG_G0, TAG_GENERATED
-from .camera_path import gravity_or_default, orbit_poses
+from .camera_path import gravity_or_default, orbit_poses, orbit_w2c
 from .canvas_inpaint import CanvasCompleter, make_outpaint_canvas
 from .geometry import dilate, front_surface_ids, intrinsics, mask_boundary_points, project, zbuffer_depth
 from .layer_lift import extrapolate_canvas_depth, fill_back_depth, lift_pixels
-from .reveal import back_layer_reveal, footprint_radius_px, outpaint_margins
+from .reveal import back_layer_reveal, depth_edge_band, footprint_radius_px, outpaint_margins
 from .rubber_sheet import cut_rubber_sheet, orbit_baseline
 from .scene_parse import SceneLayout
 from .shape_depth import (
@@ -47,11 +47,19 @@ class LayeredConfig:
     back_layer: bool = True
     outpaint: bool = True
     outpaint_pad: int = 8
+    outpaint_depth_pct: float = 95.0  # far edge content needs the widest margin; the median left gaps at the frame edge
     obj_dilate: int = 4
     seeds: tuple[int, ...] = (0, 1)
     gen_color_fix: bool = True
     gen_scale_mult: float = 0.6
     dedup_ratio: float = 0.03  # of median scene depth (James's 3% dedup)
+    # SHARP_DEMO merges generated pixels directly. Deduping them against SHARP's points removed the
+    # band a moving camera uncovers first (laptop run: 5577 of 9569 back-layer pixels), so it is off
+    # by default and kept only as an ablation switch.
+    dedup_generated: bool = False
+    edge_band: bool = True  # also fill disocclusions at depth edges outside "object" masks
+    edge_band_max_px: int = 48
+    diag_holes: bool = True  # hole maps at the end poses (cheap z-buffer, not gsplat)
 
 
 @dataclass
@@ -76,6 +84,19 @@ class LayeredResult:
     tags: np.ndarray
     report: dict
     images: dict = field(default_factory=dict)  # debug images / masks
+
+
+def _pixel_map(xyz: np.ndarray, K: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Source-view pixels hit by these points (diagnostic image)."""
+    out = np.zeros((height, width), dtype=bool)
+    if len(xyz) == 0:
+        return out
+    uv, z = project(xyz, K)
+    u = np.round(uv[:, 0]).astype(np.int64)
+    v = np.round(uv[:, 1]).astype(np.int64)
+    ok = (z > 1e-6) & (u >= 0) & (u < width) & (v >= 0) & (v < height)
+    out[v[ok], u[ok]] = True
+    return out
 
 
 DedupFn = Callable[[np.ndarray, np.ndarray, float], np.ndarray]  # (existing, cand, min_dist) -> keep mask
@@ -228,6 +249,7 @@ def run_layered_core(
         )
         scene.means, scene.scales = new_m, new_s
         rep["rubber_sheet"] = dict(baseline=base, n_cut=int(len(cut)))
+        images["rubber_cut"] = _pixel_map(scene.means[cut], K, W, H)
 
     # Step 6: what the path reveals
     near = tags != TAG_FAR_FIELD
@@ -238,16 +260,29 @@ def run_layered_core(
         if it.kind == "object":
             obj |= m
     obj = dilate(obj, cfg.obj_dilate) if obj.any() else obj
-    back_depth = fill_back_depth(depth_full, obj, rel_eps=0.02) if obj.any() else depth_full
+    back_depth = fill_back_depth(depth_full, obj, rel_eps=0.02) if obj.any() else depth_full.copy()
+    band = np.zeros((H, W), dtype=bool)
+    if cfg.back_layer and cfg.edge_band:
+        base_b = orbit_baseline(np.asarray(pivot), cfg.orbit_deg)
+        band, band_back, band_r = depth_edge_band(
+            depth_front, scene.f_px, base_b, cfg.min_shift_px, cfg.rubber_window, cfg.edge_band_max_px
+        )
+        band &= ~obj
+        back_depth = np.where(band, band_back, back_depth)
+        rep["edge_band"] = dict(radius_px=band_r, band_px=int(band.sum()))
+    cand = obj | band
     radius = footprint_radius_px(scene.means, scene.scales, scene.f_px)
     revealed = np.zeros((H, W), dtype=bool)
-    if cfg.back_layer and obj.any():
-        revealed = back_layer_reveal(scene.means, radius, back_depth, obj, K, W, H, poses)
+    if cfg.back_layer and cand.any():
+        revealed = back_layer_reveal(scene.means, radius, back_depth, cand, K, W, H, poses)
+    if "edge_band" in rep:
+        rep["edge_band"]["revealed_px"] = int((revealed & band).sum())
+    images.update(edge_band=band)
     margins = dict(left=0, right=0, top=0, bottom=0)
     if cfg.outpaint:
         edge = np.r_[depth_full[:, :4].ravel(), depth_full[:, -4:].ravel(), depth_full[:4].ravel(), depth_full[-4:].ravel()]
         edge = edge[np.isfinite(edge)]
-        margins = outpaint_margins(K, W, H, poses, float(np.median(edge)), pad=cfg.outpaint_pad)
+        margins = outpaint_margins(K, W, H, poses, float(np.percentile(edge, cfg.outpaint_depth_pct)), pad=cfg.outpaint_pad)
     rep.update(revealed_px=int(revealed.sum()), object_px=int(obj.sum()), margins=margins)
     images.update(object_mask=obj, revealed_mask=revealed)
 
@@ -263,10 +298,12 @@ def run_layered_core(
         if wanted:
             completer.prepare(list(dict.fromkeys(wanted)))
     if completer is not None and revealed.any():
-        img_b, info_b = completer.complete(rgb_u8, obj, prompt)
+        mask_b = obj | dilate(revealed & band, 2)  # objects removed + the uncovered strip behind other edges
+        images["inpaint_B_mask"] = mask_b
+        img_b, info_b = completer.complete(rgb_u8, mask_b, prompt)
         images["inpaint_B_object_removed"] = img_b
         gb = lift_pixels(img_b, back_depth, revealed, K, scale_mult=cfg.gen_scale_mult)
-        keep = dedup_fn(scene.means, gb["means"], min_dist)
+        keep = dedup_fn(scene.means, gb["means"], min_dist) if cfg.dedup_generated else np.ones(len(gb["means"]), bool)
         tags = _append(scene, tags, _subset(gb, keep), TAG_GENERATED)
         rep["layer_B"] = dict(info_b, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()))
     if completer is not None and any(margins.values()):
@@ -278,11 +315,19 @@ def run_layered_core(
         depth_all = fill_back_depth(depth_all, ~np.isfinite(depth_all))
         cdepth, Kc = extrapolate_canvas_depth(depth_all, margins, K, prior_inv_depth=prior)
         ga = lift_pixels(img_a, cdepth, cmask, Kc, scale_mult=cfg.gen_scale_mult)
-        keep = dedup_fn(scene.means, ga["means"], min_dist)
+        keep = dedup_fn(scene.means, ga["means"], min_dist) if cfg.dedup_generated else np.ones(len(ga["means"]), bool)
         ga = _subset(ga, keep)
         tag_a = np.where((far_depth is not None) & (ga["means"][:, 2] >= 0.9 * (far_depth or np.inf)), TAG_FAR_FIELD, TAG_GENERATED)
         tags = _append(scene, tags, ga, tag_a)
         rep["layer_A"] = dict(info_a, n_lifted=int(keep.sum()), canvas_hw=list(canvas.shape[:2]))
     rep["n_added"] = int(len(scene.means) - n_before)
+    if cfg.diag_holes:
+        r_all = footprint_radius_px(scene.means, scene.scales, scene.f_px)
+        rep["holes_px"] = {}
+        for yaw in (-cfg.orbit_deg, cfg.orbit_deg):
+            d = zbuffer_depth(scene.means, K, W, H, w2c=orbit_w2c(pivot, g, yaw), radius_px=r_all)
+            name = f"{yaw:+.0f}"
+            images[f"holes_yaw{name}"] = ~np.isfinite(d)
+            rep["holes_px"][name] = int((~np.isfinite(d)).sum())
     rep["seconds"] = round(time.time() - t0, 2)
     return LayeredResult(scene=scene, tags=tags, report=rep, images=images)

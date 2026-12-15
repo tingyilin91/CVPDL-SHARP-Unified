@@ -121,21 +121,30 @@ def erode(mask: np.ndarray, radius: int) -> np.ndarray:
     return ~dilate(~mask.astype(bool), radius)
 
 
+def _sliding(a: np.ndarray, radius: int, axis: int, fn, fill: float) -> np.ndarray:
+    pad = [(0, 0), (0, 0)]
+    pad[axis] = (radius, radius)
+    p = np.pad(a, pad, constant_values=fill)
+    n = a.shape[axis]
+    out = np.full(a.shape, fill)
+    for k in range(2 * radius + 1):
+        sl = [slice(None), slice(None)]
+        sl[axis] = slice(k, k + n)
+        out = fn(out, p[tuple(sl)])
+    return out
+
+
 def local_min_max(depth: np.ndarray, radius: int) -> tuple[np.ndarray, np.ndarray]:
-    """Square-window min and max of a float map, ignoring inf (empty) pixels."""
-    h, w = depth.shape
+    """Square-window min and max of a float map, ignoring inf (empty) pixels.
+
+    Separable (rows then columns), so cost grows with the radius, not its square.
+    """
     finite = np.isfinite(depth)
     lo = np.where(finite, depth, np.inf)
     hi = np.where(finite, depth, -np.inf)
-    pad_lo = np.pad(lo, radius, constant_values=np.inf)
-    pad_hi = np.pad(hi, radius, constant_values=-np.inf)
-    out_lo = np.full((h, w), np.inf)
-    out_hi = np.full((h, w), -np.inf)
-    for dy in range(2 * radius + 1):
-        for dx in range(2 * radius + 1):
-            out_lo = np.minimum(out_lo, pad_lo[dy : dy + h, dx : dx + w])
-            out_hi = np.maximum(out_hi, pad_hi[dy : dy + h, dx : dx + w])
-    return out_lo, out_hi
+    lo = _sliding(_sliding(lo, radius, 1, np.minimum, np.inf), radius, 0, np.minimum, np.inf)
+    hi = _sliding(_sliding(hi, radius, 1, np.maximum, -np.inf), radius, 0, np.maximum, -np.inf)
+    return lo, hi
 
 
 def mask_boundary_points(mask: np.ndarray) -> np.ndarray:

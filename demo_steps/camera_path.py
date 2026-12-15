@@ -57,3 +57,12 @@ def gravity_or_default(g: np.ndarray | None) -> np.ndarray:
         return CAMERA_DOWN.copy()
     g = g / n
     return g if g[1] >= 0 else -g  # 'down' should point roughly along +y in OpenCV
+
+
+def video_w2c(pivot: np.ndarray, gravity_down: np.ndarray | None, yaw_deg: float) -> np.ndarray:
+    """Pose for the orbit video: the same gravity-axis arc that step 6 predicted reveals for.
+
+    The repo's `make_orbit_w2c` turns about the camera's own y axis, which differs from the
+    planned path on photos taken from above, so the video could show unplanned holes.
+    """
+    return orbit_w2c(pivot, gravity_or_default(gravity_down), yaw_deg)

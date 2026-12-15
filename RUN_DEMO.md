@@ -45,11 +45,23 @@ huggingface-cli login
 ```
 Qwen3.5 需要很新的 transformers；若載入失敗，改裝 `pip install git+https://github.com/huggingface/transformers`。
 
+### 2b. Windows 筆電實跑時需要的設定（RTX 3070 Laptop，2026-12-15）
+- **triton**：Windows 沒有 triton，新版 transformers 會去抓 hub kernel 而失敗。每次跑之前設
+  `$env:USE_HUB_KERNELS="NO"`。
+- **gsplat 要現場編譯 CUDA**：要在 VS 2022 的 x64 環境、CUDA 12.6 下執行，否則編譯失敗。
+  在 PowerShell 用 cmd 包一層（VS 版本與路徑依你的安裝調整）：
+  ```powershell
+  cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" && set "CUDA_HOME=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.6" && set USE_HUB_KERNELS=NO && python run_unified_pipeline.py ...'
+  ```
+- **gsplat 1.5.3 的 MSVC 旗標**：`<conda env>\Lib\site-packages\gsplat\cuda\_backend.py` 約第 177 行的
+  `-Wno-attributes` 是 gcc 專用，MSVC 不認得。把它改成 `/O2` 再編譯（你的筆電環境已經改好，換新環境才需要再改一次）。
+- **LaMa**：`pip install simple-lama-inpainting --no-deps`，避免它改動已裝好的 torch 等套件。
+
 ## 3. 先跑 CPU 測試（不需要 GPU、不需要模型）
 ```powershell
 python -m pytest tests -q
 ```
-應該是 52 passed。
+應該是 61 passed。
 
 ## 4. 單張圖片
 ```powershell
@@ -73,6 +85,14 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo -o output
 - `inpaint_A_outpaint.png`、`inpaint_B_object_removed.png`、`revealed_mask.png`、`object_mask.png`
 - `layered_report.json`：每步的數字與 `vram` 欄
 
+破圖診斷（預設會輸出）：
+- `holes_yaw-12.png`、`holes_yaw+12.png`：轉到兩端時沒有任何點蓋到的像素（白色）。數字在
+  `layered_report.json` 的 `holes_px`。這是簡化的點渲染，gsplat 的點比較大，實際破洞會更少。
+- `rubber_cut.png`：第 5 步切開的點在原圖的位置。
+- `edge_band.png`：物件遮罩以外、深度斷層近側會被補背景的帶狀區域；`inpaint_B_mask.png` 是實際交給 FLUX 的遮罩。
+- `layered_report.json`：`layer_B.n_lifted` 應等於 `revealed_px`、`n_dedup_dropped` 應為 0；`edge_band` 有帶寬與露出像素數。
+- 影片多一欄 **filled only (tag 3)**：只畫生成的點，看補層到底補在哪裡。影片也改成沿第 6 步預測用的同一條重力軸路徑。
+
 Windows 注意：NVIDIA 驅動可能在顯存不夠時偷用系統記憶體（工作管理員的「共用 GPU 記憶體」上升），
 這時不會 OOM 但會非常慢。若第 7 步異常慢，看 `vram_report.json` 的峰值是否接近 8 GB，改用 Q3_K_S 或降 `--flux-max-side 640`。
 
@@ -85,6 +105,8 @@ Windows 注意：NVIDIA 驅動可能在顯存不夠時偷用系統記憶體（�
 | `--orbit-axis camera` | 繞相機 y 軸（不用 GeoCalib） |
 | `--no-cut-rubber-sheet` | 不切橡皮膜 |
 | `--no-back-layer` / `--no-outpaint` | 不補物體背後 / 畫框外 |
+| `--dedup-generated` | 生成點和 SHARP 點做 3% 去重（舊行為，會在物體邊緣破洞） |
+| `--no-edge-band` | 只補物件遮罩背後（舊行為） |
 | `--flux-seeds 0` | 只跑一個種子（省一半第 7 步時間） |
 | `--no-gen-color-fix`、`--no-depth-prior`、`--prefill telea` | 對應的小步驟 |
 | `--bg-mode recursive` | 改回補圖後重跑 SHARP（「重跑 SHARP vs 後方深度」消融） |
@@ -106,4 +128,6 @@ python eval_wildrgbd_unified.py --scenes 10 --methods sharp,demo --preset demo-8
 - `enable_sequential_cpu_offload` 搭配 GGUF 主體沒驗證過；只在剩餘顯存連 Q3 都放不下時才會用到。
 - Qwen 4-bit 的標籤品質未和 bf16 比較過；有問題可先用 16 GB 電腦跑一次存 `scene_layout.json`，再帶到筆電用快取。
 - GeoCalib 的回傳欄位依版本可能不同；讀不到時退回相機 y 軸，不會中斷。
+- 破圖修正（2026-12-15）在合成場景上驗證：±12° 兩端物件邊緣的破洞從約 4800–8800 px 降到 0；
+  真實照片的效果要看 `holes_yaw*.png` 與影片。斷層帶在深度雜訊多的照片上可能偏寬，FLUX 遮罩會跟著變大。
 - layered 模式不跑 Stage 3 gsplat 微調；長直線拉直還沒做。

@@ -78,8 +78,12 @@ def _render_multi_orbit_mp4(
     num_frames: int,
     fps: int,
     max_panel_width: int = 640,
+    w2c_fn=None,
 ) -> None:
-    """Render all compared methods side-by-side in a single H.264 orbit .mp4."""
+    """Render all compared methods side-by-side in a single H.264 orbit .mp4.
+
+    w2c_fn(yaw_deg) -> (4,4) world-to-camera; defaults to make_orbit_w2c about the camera's y axis.
+    """
     device = pivot.device
     (w, h) = meta.resolution_px
     f_px = float(meta.focal_length_px)
@@ -104,7 +108,10 @@ def _render_multi_orbit_mp4(
 
     try:
         for yaw in yaws:
-            w2c = make_orbit_w2c(pivot, yaw_deg=yaw, pitch_deg=0.0, device=device)
+            if w2c_fn is None:
+                w2c = make_orbit_w2c(pivot, yaw_deg=yaw, pitch_deg=0.0, device=device)
+            else:
+                w2c = torch.as_tensor(w2c_fn(yaw), dtype=torch.float32, device=device)
             panels = []
             for name in method_order:
                 out = renderer(

@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from .geometry import pixel_grid, pixel_rays, project, unproject, zbuffer_depth
+from .geometry import dilate, local_min_max, pixel_grid, pixel_rays, project, unproject, zbuffer_depth
+from .rubber_sheet import parallax_px
 
 
 def _border_pixels(width: int, height: int) -> np.ndarray:
@@ -89,3 +90,39 @@ def back_layer_reveal(
 def footprint_radius_px(xyz: np.ndarray, scales: np.ndarray, f_px: float) -> np.ndarray:
     """Projected radius of each Gaussian in the source view (for z-buffer splatting)."""
     return f_px * np.asarray(scales).max(axis=1) / np.maximum(np.asarray(xyz)[:, 2], 1e-6)
+
+
+def depth_edge_band(
+    depth: np.ndarray,
+    f_px: float,
+    baseline: float,
+    min_shift_px: float = 1.0,
+    window: int = 3,
+    max_px: int = 48,
+    rel_margin: float = 0.05,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Near-side pixels of every depth discontinuity that the path can uncover, with the far depth behind them.
+
+    SHARP_DEMO step 6 finds every hole the path opens, not only behind parsed objects. A pixel is in
+    the band when it lies within the path's largest parallax of a discontinuity and something nearby
+    is farther by more than `min_shift_px` of parallax. Returns (band, back_depth (nan outside), radius).
+    """
+    lo, hi = local_min_max(depth, window)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        disc = np.isfinite(lo) & np.isfinite(hi) & (parallax_px(lo, hi, f_px, baseline) > min_shift_px)
+    if not disc.any():
+        return np.zeros(depth.shape, bool), np.full(depth.shape, np.nan), 0
+    with np.errstate(invalid="ignore", divide="ignore"):
+        shift = parallax_px(lo[disc], hi[disc], f_px, baseline)
+    radius = int(min(max_px, np.ceil(np.nanmax(shift)) + 2))
+    _, far = local_min_max(depth, radius)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        near = (
+            np.isfinite(depth)
+            & np.isfinite(far)
+            & (depth < far * (1.0 - rel_margin))
+            & (parallax_px(depth, far, f_px, baseline) > min_shift_px)
+        )
+    band = near & dilate(disc, radius)
+    back = np.where(band, far, np.nan)
+    return band, back, radius

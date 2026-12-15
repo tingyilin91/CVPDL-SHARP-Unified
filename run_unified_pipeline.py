@@ -239,6 +239,21 @@ def run_unified_pipeline(
             label = f"+FG+BG ({tag})" if enable_fg else f"+BG ({tag})"
             methods_vid[label] = g_final
             order.append(label)
+        w2c_fn = None
+        if layered_report is not None:
+            # diagnostic panel: only the generated points (tag 3), and the same gravity-axis path
+            # that step 6 planned the reveal for (make_orbit_w2c turns about the camera y axis)
+            from cvpdl_utils import subset_gs
+            from demo_steps import TAG_GENERATED
+            from demo_steps.camera_path import video_w2c
+
+            gen = (_tags == TAG_GENERATED).to(g_final.mean_vectors.device)
+            if bool(gen.any()):
+                methods_vid["filled only (tag 3)"] = subset_gs(g_final, gen)
+                order.append("filled only (tag 3)")
+            piv_np = pivot.detach().cpu().numpy().astype(np.float64)
+            grav = np.asarray(layered_report.get("gravity", [0.0, 1.0, 0.0]), dtype=np.float64)
+            w2c_fn = lambda yaw: video_w2c(piv_np, grav, yaw)  # noqa: E731
 
         _render_multi_orbit_mp4(
             methods_gpu=methods_vid,
@@ -249,6 +264,7 @@ def run_unified_pipeline(
             yaw_range=demo_yaw_range,
             num_frames=120,
             fps=30,
+            w2c_fn=w2c_fn,
         )
         timings["render_video"] = round(time.time() - t_vid, 2)
 
