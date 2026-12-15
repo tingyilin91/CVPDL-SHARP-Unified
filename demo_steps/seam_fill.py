@@ -56,6 +56,22 @@ def grow_fill(values: np.ndarray, known: np.ndarray, target: np.ndarray, steps: 
     return np.where(k, v, np.nan)
 
 
+def median_filter(depth: np.ndarray, radius: int = 2) -> np.ndarray:
+    """(2r+1)^2 median ignoring non-finite pixels (removes single splats peeking through from behind)."""
+    if radius <= 0:
+        return depth.copy()
+    h, w = depth.shape
+    p = np.pad(np.where(np.isfinite(depth), depth, np.nan), radius, constant_values=np.nan)
+    stack = np.stack([p[dy : dy + h, dx : dx + w] for dy in range(2 * radius + 1) for dx in range(2 * radius + 1)])
+    with np.errstate(all="ignore"):
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            out = np.nanmedian(stack, axis=0)
+    return np.where(np.isfinite(out), out, np.inf)
+
+
 def depth_jumps(
     depth: np.ndarray,
     f_px: float,
@@ -64,13 +80,16 @@ def depth_jumps(
     radius: int = 1,
     jump_ratio: float = 1.1,
     curv_ratio: float = 0.04,
+    support_radius: int = 4,
+    min_support: int = 15,
 ) -> np.ndarray:
-    """Real depth discontinuities only.
+    """Real depth discontinuities only (expects a denoised depth, see median_filter).
 
     A pixel is an edge when the (2r+1)^2 window spans a relative depth jump > jump_ratio, the jump
     moves by > min_shift_px along the path, and inverse depth bends there. Planes (also steep ones,
     like a table seen at a grazing angle) have inverse depth affine in the image, so their second
-    difference is ~0 and they are never edges.
+    difference is ~0 and they are never edges. Edges are lines: a candidate needs at least
+    min_support candidates in its (2*support_radius+1)^2 window, which drops isolated noise blobs.
     """
     finite = np.isfinite(depth) & (depth > 0)
     lo, hi = local_min_max(np.where(finite, depth, np.inf), radius)
@@ -85,7 +104,11 @@ def depth_jumps(
     with np.errstate(invalid="ignore", divide="ignore"):
         curv = np.where(finite, d2 / np.where(finite, inv, 1.0), 0.0)
     _, curv_near = local_min_max(curv, radius)
-    return jump & (curv_near > curv_ratio)
+    cand = jump & (curv_near > curv_ratio)
+    if support_radius > 0 and cand.any():
+        count = box_mean(cand.astype(np.float64), np.ones_like(cand), support_radius) * (2 * support_radius + 1) ** 2
+        cand &= count >= min_support
+    return cand
 
 
 def band_warning(band: np.ndarray, max_frac: float) -> str | None:
@@ -128,28 +151,36 @@ def seam_band(
     depth_bias: float = 0.02,
     jump_ratio: float = 1.1,
     curv_ratio: float = 0.04,
-) -> tuple[np.ndarray, np.ndarray, int]:
-    """Returns (band, background_depth (nan outside band), width_px).
+    denoise_px: int = 2,
+    return_edges: bool = False,
+):
+    """Returns (band, background_depth (nan outside band), width_px = widest band[, edges]).
 
-    The band is the near side of real depth jumps, at most width_px away from them.
-    Which side is near is decided per edge: depth below the geometric mean of the two sides.
+    The band is the near side of real depth jumps, at most as wide as that edge's own parallax
+    (+2 px, clipped to [min_px, max_px]). Which side is near is decided per edge: depth below the
+    geometric mean of the two sides. Detection runs on a median-filtered depth.
     """
     shape = depth.shape
-    disc = depth_jumps(depth, f_px, baseline, min_shift_px, jump_radius, jump_ratio, curv_ratio)
+    dm = median_filter(depth, denoise_px)
+    disc = depth_jumps(dm, f_px, baseline, min_shift_px, jump_radius, jump_ratio, curv_ratio)
     if not disc.any():
-        return np.zeros(shape, bool), np.full(shape, np.nan), 0
-    lo, hi = local_min_max(depth, jump_radius)
+        out = (np.zeros(shape, bool), np.full(shape, np.nan), 0)
+        return out + (disc,) if return_edges else out
+    lo, hi = local_min_max(dm, jump_radius)
     with np.errstate(invalid="ignore", divide="ignore"):
-        shift = float(np.nanmax(parallax_px(lo[disc], hi[disc], f_px, baseline)))
-    width = int(np.clip(np.ceil(shift) + 2, min_px, max_px))
-    zone = dilate(disc, width)
+        shift = np.where(disc, parallax_px(lo, hi, f_px, baseline), 0.0)
+    w_edge = np.clip(np.ceil(np.nan_to_num(shift)) + 2, min_px, max_px)
+    width = int(w_edge[disc].max())
+    zone = np.zeros(shape, bool)
+    for w in sorted({int(x) for x in np.unique(w_edge[disc])}):  # each edge reaches only as far as it opens
+        zone |= dilate(disc & (w_edge == w), max(w - jump_radius, 1))  # edge pixels already sit jump_radius off
     with np.errstate(invalid="ignore"):
         mid = grow_fill(np.sqrt(lo * hi), disc, zone, steps=width + 1)  # each edge's own split depth
-        finite = np.isfinite(depth) & np.isfinite(mid)
-        band = zone & finite & (depth < mid)
-        ref = zone & finite & (depth >= mid)
-    bg = grow_fill(depth, ref, band, steps=2 * width + 2)
+        finite = np.isfinite(dm) & np.isfinite(mid)
+        band = zone & finite & (dm < mid)
+        ref = zone & finite & (dm >= mid)
+    bg = grow_fill(dm, ref, band, steps=2 * width + 2)
     bg = box_mean(bg, band & np.isfinite(bg), smooth_px) if smooth_px > 0 else bg
     band &= np.isfinite(bg)
     bg = np.where(band, bg * (1.0 + depth_bias), np.nan)
-    return band, bg, width
+    return (band, bg, width, disc) if return_edges else (band, bg, width)

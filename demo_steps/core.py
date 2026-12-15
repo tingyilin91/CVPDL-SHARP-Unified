@@ -79,6 +79,7 @@ class LayeredConfig:
     seam_jump_radius: int = 1  # edges: relative depth jump inside a (2r+1)^2 window ...
     seam_jump_ratio: float = 1.1  # ... larger than this ratio
     seam_curv_ratio: float = 0.04  # ... where inverse depth bends (planes and slopes never qualify)
+    seam_denoise_px: int = 2  # 5x5 median before edge detection (single splats peeking through)
     seam_max_frac: float = 0.15  # warn when the band covers more of the image than this
     seam_min_alpha: float = 0.998  # seam points only where SHARP is this opaque at 0 deg (no show-through)
     seam_alpha_radius: int = 3  # ... over this neighbourhood (a 1.5x splat spills ~3 px)
@@ -310,11 +311,14 @@ def run_layered_core(
         margins = outpaint_margins(K, W, H, poses, float(np.percentile(edge, cfg.outpaint_depth_pct)), pad=cfg.outpaint_pad)
     seam = np.zeros((H, W), dtype=bool)
     if cfg.seam_fill:
-        seam, seam_bg, seam_w = seam_band(
+        seam, seam_bg, seam_w, seam_edges = seam_band(
             depth_full, scene.f_px, orbit_baseline(np.asarray(pivot), cfg.orbit_deg), min_shift_px=cfg.min_shift_px,
             jump_radius=cfg.seam_jump_radius, min_px=cfg.seam_min_px, max_px=cfg.seam_max_px, smooth_px=cfg.seam_smooth_px,
             depth_bias=cfg.seam_depth_bias, jump_ratio=cfg.seam_jump_ratio, curv_ratio=cfg.seam_curv_ratio,
+            denoise_px=cfg.seam_denoise_px, return_edges=True,
         )
+        images["seam_edges"] = seam_edges
+        images["seam_depth_mm"] = np.clip(np.nan_to_num(depth_full * 1000.0, posinf=0.0), 0, 65535).astype(np.uint16)
         rep["seam"] = dict(width_px=seam_w, band_px=int(seam.sum()), band_frac=round(float(seam.mean()), 4))
         warn = band_warning(seam, cfg.seam_max_frac)
         if warn:

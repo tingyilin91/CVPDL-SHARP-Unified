@@ -62,7 +62,7 @@ Qwen3.5 需要很新的 transformers；若載入失敗，改裝 `pip install git
 ```powershell
 python -m pytest tests -q
 ```
-應該是 88 passed。
+應該是 90 passed。
 
 ## 4. 單張圖片
 ```powershell
@@ -105,8 +105,10 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb-min -
   1. 畫框外：FLUX 只補邊框外一圈，深度在 inverse depth 上平滑（`--outpaint-smooth-px 7`）並往後推 2%（`--outpaint-depth-bias 0.02`）。
   2. 深度斷層：只在斷層的近側畫 10–20 px 的細帶（寬度依 ±12° 的視差決定），LaMa 只補這條帶，
      深度取附近背景平滑後再往後推 2%，所以 0° 時被 SHARP 的前景擋住。不移除整個物件。
-- 斷層只認真正的跳變：3×3 視窗內深度比 > 1.1（`--seam-jump-ratio`），而且 inverse depth 在那裡彎折；
-  平面和斜面（例如桌面）的 inverse depth 是線性的，不會被當成斷層。細帶最多離斷層 20 px。
+- 斷層只認真正的跳變：先對深度做 5×5 中位數濾波（去掉從後面透出的單顆點），再要求 3×3 視窗內深度比 > 1.1
+  （`--seam-jump-ratio`）、inverse depth 在那裡彎折，而且 9×9 內至少 15 個候選（斷層是線，雜訊是點）。
+  平面和斜面（例如桌面）的 inverse depth 是線性的，不會被當成斷層。每條斷層的細帶寬度依它自己的視差，最多 20 px。
+- 診斷圖：`seam_edges.png`（偵測到的斷層）、`seam_band_raw.png`（過濾前的細帶）、`seam_depth_mm.png`（16-bit 深度，mm）。
 - 細帶占畫面超過 15%（`--seam-max-frac`）時，`layered_report.json` 的 `warnings` 會記一筆。
 - 0° 不透出：細帶點只放在 SHARP 自己的點在前面累積不透明度 ≥ 0.998 的地方（`--seam-min-alpha`，含周圍 3 px），
   `seam.zero_view_est` 是估計的 0° 受影響像素；`layer_A.border_soft_px` 是畫框邊 2 px 內 SHARP 半透明的像素
@@ -115,9 +117,10 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb-min -
 - 等於 `demo-8gb` 再加：`--no-shape-depth --no-far-field --no-cut-rubber-sheet --no-back-layer --no-edge-band --seam-fill`。
 - 新輸出：`seam_band.png`（細帶位置）、`inpaint_seam.png`（LaMa 補完的圖）、`layered_report.json` 的 `seam`
   （`width_px`、`band_px`、`n_lifted`）、`coverage_gsplat.json` 的 `zero_view_diff`（0° 時和 SHARP 的差，應為 0）、`zero_view_diff.png`。
-- 一鍵執行（筆電，已啟用 Python 環境）：`cmd /c scripts\run_min_cup.cmd`。會跑 pytest、複製
-  `outputs\teaser_cup_8gb_lama` 的場景快取、設好 VS x64 / CUDA 12.6 / `USE_HUB_KERNELS`、跑杯子到
-  `outputs\teaser_cup_8gb_min2`，最後只印精簡結果並存成 `summary.txt`。
+- 一鍵執行（筆電，Anaconda Prompt、`conda activate sharp`、cd 到 repo）：`scripts\run_min_cup.cmd`。
+  先設好 VS 2022 x64（找不到 `cl.exe` 就停）與 CUDA 12.6（找不到 `nvcc.exe` 就停）、`USE_HUB_KERNELS=NO`，
+  再跑 pytest、複製 `outputs\teaser_cup_8gb_lama` 的場景快取、跑杯子到 `outputs\teaser_cup_8gb_min3`，
+  最後只印精簡結果並存成 `summary.txt`。
 - 限制：SHARP 輪廓半透明的地方不補點，所以 ±12° 時輪廓旁可能留幾個像素的細縫。細帶最寬 20 px，前後深度差很大（±12° 視差超過 20 px）的地方仍可能有細縫。
 
 Windows 注意：NVIDIA 驅動可能在顯存不夠時偷用系統記憶體（工作管理員的「共用 GPU 記憶體」上升），

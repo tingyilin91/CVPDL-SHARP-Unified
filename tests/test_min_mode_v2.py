@@ -87,3 +87,43 @@ def test_zero_view_change_split_by_region():
     seam[18, 18] = True
     rep = zero_view_regions(a, b, seam, border_px=4, seam_pad=4)
     assert rep == dict(changed_px_border=1, changed_px_seam=1, changed_px_other=1)
+
+
+def _cup_photo_depth(noise=0.0, speckle=0.0, seed=0):
+    """Laptop-size stand-in for the cup photo: wall, sloping table, cylinder cup standing on it, cork on top."""
+    v, u = np.mgrid[0:H, 0:W].astype(np.float64)
+    d = np.full((H, W), 2.5)
+    t = v >= 140
+    inv = 1 / 2.5 + (1.0 - 1 / 2.5) * (v - 140) / (300 - 140)  # table: 2.5 at v=140, 1.0 under the cup's base
+    d[t] = 1.0 / inv[t]
+    x = (u - 270) / 70.0
+    cup = (np.abs(x) < 1) & (v >= 100) & (v < 300)
+    d[cup] = 1.0 - 0.07 * np.sqrt(np.clip(1 - x[cup] ** 2, 0, 1))  # cylinder, nearest in the middle
+    cork = (np.abs(u - 270) < 22) & (v >= 72) & (v < 100)
+    d[cork] = 0.95
+    rng = np.random.default_rng(seed)
+    d = d * (1 + noise * rng.standard_normal((H, W)))
+    sp = rng.random((H, W)) < speckle
+    d[sp] = d[sp] * rng.uniform(1.1, 1.5, int(sp.sum()))  # single back splats peeking through, as in the z-buffer
+    return d, cup | cork
+
+
+def test_cup_photo_band_stays_small_with_noise():
+    """Laptop v2 run: band_frac 0.43 on the cup photo (noise and single back splats read as edges)."""
+    for noise, speckle in ((0.0, 0.0), (0.015, 0.0), (0.0, 0.03), (0.03, 0.05)):
+        d, obj = _cup_photo_depth(noise, speckle)
+        band, _, w = seam_band(d, F, BASE)
+        assert 0.02 < band.mean() < 0.10, (noise, speckle, band.mean())
+        assert (band & ~obj).mean() < 0.01, (noise, speckle)  # the table and wall stay out
+        assert w <= 20
+
+
+def test_band_width_follows_each_edge():
+    d = np.full((H, W), 1.12)
+    d[100:300, 60:160] = 1.0  # small step: ~10 px parallax -> ~12 px band
+    d[100:300, 360:460] = 0.4  # big step -> capped width
+    band, _, w = seam_band(d, F, BASE, min_px=10, max_px=20)
+    assert w == 20
+    assert band[150:250, 60 + 5].any()
+    assert not band[100 + 14 : 300 - 14, 60 + 14 : 160 - 14].any()  # the small step's band stays ~12 px
+    assert band[150:250, 360 + 15].any()  # the big step's band reaches further
