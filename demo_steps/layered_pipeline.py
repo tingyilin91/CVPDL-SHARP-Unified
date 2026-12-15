@@ -163,6 +163,16 @@ def run_layered_completion(
                 return flux(rgb, mask, prompt, seed)
 
     completer = CanvasCompleter(backend=_FluxOnSlot(), seeds=cfg.seeds, prefill=make_prefill(mcfg.prefill), color_fix=cfg.gen_color_fix)
+    remover = None
+    if cfg.remove_with == "lama":
+        lama_fill = make_prefill("lama")  # falls back to OpenCV Telea (with a warning) if LaMa is not installed
+
+        def _lama(rgb, mask, prompt, seed):
+            slot.release()  # LaMa loads and frees itself; keep nothing else on the GPU meanwhile
+            with memlog.step("step7_lama_remove"):
+                return lama_fill(rgb, mask)
+
+        remover = CanvasCompleter(backend=_lama, seeds=(0,), prefill=None, color_fix=cfg.gen_color_fix)
     prior_fn = None
     if mcfg.depth_prior:
         prior = DepthAnythingPrior(mcfg.depth_prior_model)
@@ -178,7 +188,8 @@ def run_layered_completion(
 
     try:
         res = run_layered_core(
-            sc, rgb0, layout, masks, completer, pivot.detach().cpu().numpy().astype(np.float64), gravity, cfg, tags, prior_fn=prior_fn, dedup_fn=dedup_fn
+            sc, rgb0, layout, masks, completer, pivot.detach().cpu().numpy().astype(np.float64), gravity, cfg, tags, prior_fn=prior_fn, dedup_fn=dedup_fn,
+            remover=remover,
         )
     finally:
         slot.release()

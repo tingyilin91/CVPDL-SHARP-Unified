@@ -30,6 +30,10 @@ _OPTS = [
     click.option("--cut-rubber-sheet/--no-cut-rubber-sheet", default=True, show_default=True, help="第 5 步"),
     click.option("--back-layer/--no-back-layer", default=True, show_default=True, help="第 6-8 步：物體背後（B 版）"),
     click.option("--outpaint/--no-outpaint", default=True, show_default=True, help="第 6-8 步：畫框外（A 版）"),
+    click.option("--remove-with", type=click.Choice(["flux", "lama"]), default="flux", show_default=True,
+                 help="第 7 步 B 版（移除物件後的背景）用 FLUX 或 LaMa；畫框外 A 版一律 FLUX"),
+    click.option("--lift-whole-mask/--lift-revealed-only", default=True, show_default=True,
+                 help="第 8 步：物件背後整片都放點（demo 做法），或只放在預測會露出的像素"),
     click.option("--edge-band/--no-edge-band", default=True, show_default=True, help="第 6 步：非物件的深度斷層後方也補（不只物件遮罩）"),
     click.option("--dedup-generated/--no-dedup-generated", default=False, show_default=True,
                  help="第 8 步：生成點和 SHARP 點做 3%% 去重（消融用；開了會在邊緣破洞）"),
@@ -48,7 +52,7 @@ _OPTS = [
 
 DEMO_KEYS = [
     "bg_mode", "preset", "parse_mode", "vlm_model", "vlm_quant", "vlm_thinking", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
-    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
+    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
     "flux_guidance", "prefill", "gen_color_fix", "depth_prior",
 ]
 
@@ -74,6 +78,8 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
         outpaint=d["outpaint"],
         edge_band=d.get("edge_band", True),
         dedup_generated=d.get("dedup_generated", False),
+        remove_with=d.get("remove_with", "flux"),
+        lift_whole_mask=d.get("lift_whole_mask", True),
         seeds=tuple(int(s) for s in str(d["flux_seeds"]).split(",") if s.strip()),
         gen_color_fix=d["gen_color_fix"],
     )
@@ -99,7 +105,8 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
 PRESETS = {
     "demo": dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0),
     "demo-8gb": dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0,
-                     vlm_quant="4bit", vlm_thinking=False, flux_quant="auto", flux_max_side=768, offload_sharp=True),
+                     vlm_quant="4bit", vlm_thinking=False, flux_quant="auto", flux_max_side=768, offload_sharp=True,
+                     remove_with="lama"),
 }
 
 

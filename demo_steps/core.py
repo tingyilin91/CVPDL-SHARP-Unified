@@ -60,6 +60,12 @@ class LayeredConfig:
     edge_band: bool = True  # also fill disocclusions at depth edges outside "object" masks
     edge_band_max_px: int = 48
     diag_holes: bool = True  # hole maps at the end poses (cheap z-buffer, not gsplat)
+    # Layer B (object removed): "flux" or "lama". FLUX Fill at full strength ignores the LaMa base and
+    # painted a new object of the mask's shape on the laptop run; LaMa only removes.
+    remove_with: str = "flux"
+    # Lift every pixel of the B mask (as SHARP_DEMO does), not only the pixels the 6-pose reveal check
+    # sampled; the sampled set came out as a grid and rendered as stripes.
+    lift_whole_mask: bool = True
 
 
 @dataclass
@@ -222,6 +228,7 @@ def run_layered_core(
     tags: np.ndarray | None = None,
     prior_fn: PriorFn | None = None,
     dedup_fn: DedupFn | None = None,
+    remover: CanvasCompleter | None = None,
 ) -> LayeredResult:
     cfg = cfg or LayeredConfig()
     dedup_fn = dedup_fn or grid_dedup
@@ -293,16 +300,19 @@ def run_layered_core(
     edges = "; ".join(f"{k}: {v}" for k, v in layout.edges.items() if v)
     prompt_a = prompt + (f". Beyond the frame: {edges}" if edges else "")
     n_before = len(scene.means)
+    b_by = remover if remover is not None else completer
     if completer is not None:
-        wanted = ([prompt] if revealed.any() else []) + ([prompt_a] if any(margins.values()) else [])
+        wanted = ([prompt] if revealed.any() and remover is None else []) + ([prompt_a] if any(margins.values()) else [])
         if wanted:
             completer.prepare(list(dict.fromkeys(wanted)))
-    if completer is not None and revealed.any():
+    if b_by is not None and revealed.any():
         mask_b = obj | dilate(revealed & band, 2)  # objects removed + the uncovered strip behind other edges
         images["inpaint_B_mask"] = mask_b
-        img_b, info_b = completer.complete(rgb_u8, mask_b, prompt)
+        img_b, info_b = b_by.complete(rgb_u8, mask_b, prompt)
+        info_b = dict(info_b, removed_with="remover" if remover is not None else "flux")
         images["inpaint_B_object_removed"] = img_b
-        gb = lift_pixels(img_b, back_depth, revealed, K, scale_mult=cfg.gen_scale_mult)
+        lift_b = mask_b if cfg.lift_whole_mask else revealed
+        gb = lift_pixels(img_b, back_depth, lift_b, K, scale_mult=cfg.gen_scale_mult)
         keep = dedup_fn(scene.means, gb["means"], min_dist) if cfg.dedup_generated else np.ones(len(gb["means"]), bool)
         tags = _append(scene, tags, _subset(gb, keep), TAG_GENERATED)
         rep["layer_B"] = dict(info_b, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()))

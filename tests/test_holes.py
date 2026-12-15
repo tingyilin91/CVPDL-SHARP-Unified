@@ -72,7 +72,7 @@ def _interior_holes(scene, K, pivot, cfg):
 def test_back_layer_is_not_deduped_by_default():
     res, K, pivot, cfg = _run(1.0, 1.2)  # object close to the wall: the laptop's cup in front of corks
     assert res.report["layer_B"]["n_dedup_dropped"] == 0
-    assert res.report["layer_B"]["n_lifted"] == res.report["revealed_px"]
+    assert res.report["layer_B"]["n_lifted"] == int(res.images["inpaint_B_mask"].sum())  # whole mask, none dropped
     assert _interior_holes(res.scene, K, pivot, cfg) == [0, 0]
 
 

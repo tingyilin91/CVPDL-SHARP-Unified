@@ -61,7 +61,7 @@ Qwen3.5 需要很新的 transformers；若載入失敗，改裝 `pip install git
 ```powershell
 python -m pytest tests -q
 ```
-應該是 61 passed。
+應該是 67 passed。
 
 ## 4. 單張圖片
 ```powershell
@@ -71,7 +71,8 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb -o ou
 python run_unified_pipeline.py --image path\to\photo.jpg --preset demo -o outputs\photo_demo
 ```
 - `--preset demo` = `--no-fg --bg-mode layered --orbit-deg 12 --demo-yaw-range 12`
-- `--preset demo-8gb` 另加 `--vlm-quant 4bit --flux-max-side 768`（明確給的參數優先）
+- `--preset demo-8gb` 另加 `--vlm-quant 4bit --flux-max-side 768 --remove-with lama`（明確給的參數優先）。
+  移除物件（B 版）用 LaMa，FLUX 只補畫框外：筆電上 FLUX 在杯子的位置畫出新的花瓶。
 - 兩者都會在第 2 步前把 SHARP 移回 CPU（`--keep-sharp` 可關），同一時間 GPU 上只有一個大模型。
 - FLUX 主體 `--flux-quant auto` 依載入時的剩餘顯存挑：bf16 → Q8_0 → Q5_K_S → Q4_K_S → Q3_K_S；
   8 GB 筆電在 768 邊長下多半會挑 Q3_K_S。想試 Q4：`--flux-quant Q4_K_S`（放不下時會改成逐層 offload，很慢）。
@@ -91,6 +92,8 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo -o output
 - `rubber_cut.png`：第 5 步切開的點在原圖的位置。
 - `edge_band.png`：物件遮罩以外、深度斷層近側會被補背景的帶狀區域；`inpaint_B_mask.png` 是實際交給 FLUX 的遮罩。
 - `layered_report.json`：`layer_B.n_lifted` 應等於 `revealed_px`、`n_dedup_dropped` 應為 0；`edge_band` 有帶寬與露出像素數。
+- `coverage_SHARP_yaw±12.png`、`coverage_ours_yaw±12.png`、`coverage_gsplat.json`：用 gsplat 實際渲染兩端的
+  alpha（黑 = 沒畫到），`low_alpha_px` 是 alpha<0.5 的像素數。比 `holes_yaw*.png` 可信。
 - 影片多一欄 **filled only (tag 3)**：只畫生成的點，看補層到底補在哪裡。影片也改成沿第 6 步預測用的同一條重力軸路徑。
 
 Windows 注意：NVIDIA 驅動可能在顯存不夠時偷用系統記憶體（工作管理員的「共用 GPU 記憶體」上升），
@@ -106,6 +109,8 @@ Windows 注意：NVIDIA 驅動可能在顯存不夠時偷用系統記憶體（�
 | `--no-cut-rubber-sheet` | 不切橡皮膜 |
 | `--no-back-layer` / `--no-outpaint` | 不補物體背後 / 畫框外 |
 | `--dedup-generated` | 生成點和 SHARP 點做 3% 去重（舊行為，會在物體邊緣破洞） |
+| `--remove-with flux` | 移除物件也用 FLUX（16 GB `--preset demo` 的預設） |
+| `--lift-revealed-only` | 只在預測會露出的像素放點（舊行為，會出現條紋） |
 | `--no-edge-band` | 只補物件遮罩背後（舊行為） |
 | `--flux-seeds 0` | 只跑一個種子（省一半第 7 步時間） |
 | `--no-gen-color-fix`、`--no-depth-prior`、`--prefill telea` | 對應的小步驟 |

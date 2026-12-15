@@ -43,6 +43,43 @@ from demo_steps.layered_pipeline import DemoModelConfig, run_layered_completion
 LOGGER = logging.getLogger(__name__)
 
 
+
+@torch.no_grad()
+def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: dict, out_dir: Path) -> dict:
+    """gsplat alpha at the two ends of the planned path (black = nothing rendered).
+
+    The z-buffer hole maps in layered_report miss thin or sparse coverage that gsplat shows as streaks.
+    Writes coverage_{method}_yaw{+-deg}.png and coverage_gsplat.json.
+    """
+    from sharp.utils import gsplat
+
+    from cvpdl_utils import build_intrinsics
+    from demo_steps.camera_path import video_w2c
+    from demo_steps.coverage import coverage_report
+
+    device = pivot.device
+    (w, h) = meta.resolution_px
+    intr = build_intrinsics(float(meta.focal_length_px), w, h, device)
+    renderer = gsplat.GSplatRenderer(color_space=meta.color_space)
+    deg = float(layered_report.get("config", {}).get("orbit_deg", 12.0))
+    piv = pivot.detach().cpu().numpy().astype(np.float64)
+    grav = np.asarray(layered_report.get("gravity", [0.0, 1.0, 0.0]), dtype=np.float64)
+    result = {}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for name, g in methods.items():
+        alphas = {}
+        for yaw in (-deg, deg):
+            w2c = torch.as_tensor(video_w2c(piv, grav, yaw), dtype=torch.float32, device=device)
+            out = renderer(g, extrinsics=w2c[None], intrinsics=intr[None], image_width=w, image_height=h)
+            alphas[f"{yaw:+.0f}"] = out.alpha[0].squeeze().float().cpu().numpy()
+        rep, imgs = coverage_report(alphas)
+        for k, img in imgs.items():
+            cv2.imwrite(str(out_dir / f"coverage_{name}_yaw{k}.png"), img)
+        result[name] = rep
+    (out_dir / "coverage_gsplat.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    LOGGER.info("gsplat 覆蓋率（alpha<0.5 的像素）：%s", {m: {k: v["low_alpha_px"] for k, v in r.items()} for m, r in result.items()})
+    return result
+
 @dataclass
 class UnifiedPipelineResult:
     g0: Gaussians3D
@@ -235,7 +272,8 @@ def run_unified_pipeline(
             methods_vid["+FG (Zero123++)"] = fg_res.g_fg
             order.append("+FG (Zero123++)")
         if enable_bg:
-            tag = "layered FLUX" if bg_mode == "layered" else inpaint_backend
+            rm = (layered_cfg or LayeredConfig()).remove_with
+            tag = ("layered LaMa+FLUX" if rm == "lama" else "layered FLUX") if bg_mode == "layered" else inpaint_backend
             label = f"+FG+BG ({tag})" if enable_fg else f"+BG ({tag})"
             methods_vid[label] = g_final
             order.append(label)
@@ -268,11 +306,18 @@ def run_unified_pipeline(
         )
         timings["render_video"] = round(time.time() - t_vid, 2)
 
+    coverage = None
+    if layered_report is not None:
+        coverage = _gsplat_coverage(
+            {"SHARP": g0, "ours": g_final}, meta, pivot, layered_report, output_dir / "stage2_layered"
+        )
+
     timings["total"] = round(time.time() - t_all, 2)
     report = {
         "stem": stem,
         "enable_fg": enable_fg,
         "enable_bg": enable_bg,
+        "gsplat_coverage": coverage,
         "bg_mode": bg_mode if enable_bg else None,
         "inpaint_backend": inpaint_backend if (enable_bg and bg_mode == "recursive") else ("flux" if enable_bg else None),
         "view_mode": view_mode,

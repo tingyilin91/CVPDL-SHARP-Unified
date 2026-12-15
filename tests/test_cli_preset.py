@@ -54,3 +54,9 @@ def test_hole_fix_defaults_and_ablation_switches():
     assert s["cfg"].dedup_generated is False and s["cfg"].edge_band is True
     s = _run(["--preset", "demo-8gb", "--dedup-generated", "--no-edge-band"])
     assert s["cfg"].dedup_generated is True and s["cfg"].edge_band is False
+
+
+def test_8gb_removes_objects_with_lama():
+    assert _run(["--preset", "demo-8gb"])["cfg"].remove_with == "lama"
+    assert _run(["--preset", "demo"])["cfg"].remove_with == "flux"
+    assert _run(["--preset", "demo-8gb", "--remove-with", "flux"])["cfg"].remove_with == "flux"
