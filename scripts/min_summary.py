@@ -52,6 +52,8 @@ def build_summary(out: Path, pytest_rc: int, run_rc: int | None, pytest_log: Pat
         cc = seam["color_check"]
         lines.append(f"seam colour: from={seam.get('coloured_from')}, mean_rgb={cc.get('seam_mean_rgb')}, "
                      f"d_to_bg={cc.get('d_to_bg')}, d_to_fg={cc.get('d_to_fg')} (small d_to_bg, large d_to_fg = no ghost)")
+        lines.append(f"seam colour ref: ref_px={seam.get('ref_px')}, colour_ref_px={seam.get('colour_ref_px')}, "
+                     f"n_unreached={seam.get('n_unreached')} (unreached band pixels are dropped)")
     la = rep.get("layer_A")
     if la:
         lines.append(f"layer_A: n_lifted={la.get('n_lifted')}, border_soft_px={la.get('border_soft_px')}, "

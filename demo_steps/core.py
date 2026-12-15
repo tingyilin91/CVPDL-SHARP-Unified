@@ -20,7 +20,7 @@ from .layer_lift import extrapolate_canvas_depth, fill_back_depth, lift_pixels
 from .reveal import back_layer_reveal, depth_edge_band, footprint_radius_px, outpaint_margins
 from .rubber_sheet import cut_rubber_sheet, orbit_baseline
 from .scene_parse import SceneLayout
-from .seam_fill import background_colour_fill, band_warning, box_mean, colour_check, front_alpha, grow_fill, outpaint_edge_guard, seam_band
+from .seam_fill import background_colour_fill, band_warning, box_mean, colour_check, colour_reference, front_alpha, grow_fill, outpaint_edge_guard, seam_band
 from .shape_depth import (
     choose_normal,
     disc_normal_candidates,
@@ -84,6 +84,8 @@ class LayeredConfig:
     seam_max_frac: float = 0.30  # close-up photos have many real edges (cup photo: 21% with clean edges)  # warn when the band covers more of the image than this
     seam_min_alpha: float = 0.998  # seam points only where SHARP is this opaque at 0 deg (no show-through)
     seam_alpha_radius: int = 3  # ... over this neighbourhood (a 1.5x splat spills ~3 px)
+    seam_ref_backoff_px: int = 6  # take seam colours this far past the depth edge (depth and colour edges can be 3-5 px apart)
+    seam_ref_mask_px: int = 6  # ... and this far outside the parsed object masks (< 0: ignore the masks)
     outpaint_edge_guard: bool = False  # shrink/drop margin splats that would show through soft SHARP edges at 0 deg
     outpaint_depth_bias: float = 0.0
     outpaint_smooth_px: int = 0  # box-smooth the outpaint depth (inverse depth) so the margin does not crack
@@ -287,6 +289,7 @@ def run_layered_core(
     for it, m in zip(layout.items, masks):
         if it.kind == "object":
             obj |= m
+    obj_raw = obj.copy()
     obj = dilate(obj, cfg.obj_dilate) if obj.any() else obj
     back_depth = fill_back_depth(depth_full, obj, rel_eps=0.02) if obj.any() else depth_full.copy()
     band = np.zeros((H, W), dtype=bool)
@@ -318,6 +321,7 @@ def run_layered_core(
             jump_radius=cfg.seam_jump_radius, min_px=cfg.seam_min_px, max_px=cfg.seam_max_px, smooth_px=cfg.seam_smooth_px,
             depth_bias=cfg.seam_depth_bias, jump_ratio=cfg.seam_jump_ratio, curv_ratio=cfg.seam_curv_ratio,
             denoise_px=cfg.seam_denoise_px, return_info=True,
+            ref_extra_px=cfg.seam_ref_backoff_px + max(cfg.seam_ref_mask_px, 0) + 4,
         )
         images["seam_edges"] = seam_info["edges"]
         images["seam_depth_mm"] = np.clip(np.nan_to_num(depth_full * 1000.0, posinf=0.0), 0, 65535).astype(np.uint16)
@@ -369,13 +373,28 @@ def run_layered_core(
         tags = _append(scene, tags, _subset(gb, keep), TAG_GENERATED)
         rep["layer_B"] = dict(info_b, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()))
     if seam.any() and (cfg.seam_color == "background" or b_by is not None):
+        cref = seam_info["ref"]
         if cfg.seam_color == "background":
-            img_s = background_colour_fill(rgb_u8, seam, seam_info["ref"], steps=2 * seam_w + 2)
-            info_s = dict(coloured_from="background")
+            cref = colour_reference(
+                seam_info["ref"], seam_info["edges"], obj_raw if cfg.seam_ref_mask_px >= 0 else None,
+                cfg.seam_ref_backoff_px, max(cfg.seam_ref_mask_px, 0),
+            )
+            gap = cfg.seam_ref_backoff_px + max(cfg.seam_ref_mask_px, 0) + 4 + seam_w  # as far as the reference reaches
+            # spread through the raw band (before the 0-deg alpha filter) and the gap left by backoff / masks
+            img_s, coloured = background_colour_fill(
+                rgb_u8, seam, cref, steps=3 * seam_w + gap + 2, through=dilate(images["seam_band_raw"], gap)
+            )
+            info_s = dict(coloured_from="background", ref_px=int(seam_info["ref"].sum()), colour_ref_px=int(cref.sum()),
+                          n_unreached=int((seam & ~coloured).sum()))
+            images["seam_colour_ref"] = cref
+            seam = seam & coloured  # never fall back to the original colour (= the object, i.e. the ghost)
+            seam_bg = np.where(seam, seam_bg, np.nan)
         else:
             img_s, info_s = b_by.complete(rgb_u8, seam, prompt)
             info_s = dict(info_s, coloured_from="remover" if remover is not None else "flux")
-        rep["seam"]["color_check"] = colour_check(rgb_u8, img_s, seam, seam_info["ref"], seam_w)
+        rep["seam"]["color_check"] = colour_check(
+            rgb_u8, img_s, seam, cref, seam_w + cfg.seam_ref_backoff_px + max(cfg.seam_ref_mask_px, 0)
+        )
         images["inpaint_seam"] = img_s
         gs = lift_pixels(img_s, seam_bg, seam, K, scale_mult=cfg.gen_scale_mult)
         keep = dedup_fn(scene.means, gs["means"], min_dist) if cfg.dedup_generated else np.ones(len(gs["means"]), bool)

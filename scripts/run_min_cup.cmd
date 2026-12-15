@@ -3,7 +3,7 @@ rem One-shot laptop run of --preset demo-8gb-min on the cup photo. Paste back on
 rem Run in an Anaconda Prompt with the env active, from the repo folder:  scripts\run_min_cup.cmd
 setlocal
 cd /d "%~dp0.."
-set "OUT=outputs\teaser_cup_8gb_min4"
+set "OUT=outputs\teaser_cup_8gb_min5"
 set "CACHE=outputs\teaser_cup_8gb_lama\stage2_layered"
 if not exist "%OUT%\stage2_layered" mkdir "%OUT%\stage2_layered"
 

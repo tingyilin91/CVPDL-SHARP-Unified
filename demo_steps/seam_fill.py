@@ -153,6 +153,7 @@ def seam_band(
     curv_ratio: float = 0.04,
     denoise_px: int = 2,
     return_info: bool = False,
+    ref_extra_px: int = 0,
 ):
     """Returns (band, background_depth (nan outside band), width_px = widest band[, info: edges and the far-side pixels]).
 
@@ -172,13 +173,15 @@ def seam_band(
     w_edge = np.clip(np.ceil(np.nan_to_num(shift)) + 2, min_px, max_px)
     width = int(w_edge[disc].max())
     zone = np.zeros(shape, bool)
+    zone_ref = np.zeros(shape, bool)  # the far side may reach further, so colours can be taken away from the edge
     for w in sorted({int(x) for x in np.unique(w_edge[disc])}):  # each edge reaches only as far as it opens
         zone |= dilate(disc & (w_edge == w), max(w - jump_radius, 1))  # edge pixels already sit jump_radius off
+        zone_ref |= dilate(disc & (w_edge == w), max(w - jump_radius, 1) + max(int(ref_extra_px), 0))
     with np.errstate(invalid="ignore"):
-        mid = grow_fill(np.sqrt(lo * hi), disc, zone, steps=width + 1)  # each edge's own split depth
+        mid = grow_fill(np.sqrt(lo * hi), disc, zone_ref, steps=width + int(ref_extra_px) + 1)  # each edge's own split depth
         finite = np.isfinite(dm) & np.isfinite(mid)
         band = zone & finite & (dm < mid)
-        ref = zone & finite & (dm >= mid) & ~(depth < mid)  # far side in the raw depth too (the median rounds corners)
+        ref = zone_ref & finite & (dm >= mid) & ~(depth < mid)  # far side in the raw depth too (the median rounds corners)
     bg = grow_fill(dm, ref, band, steps=2 * width + 2)
     bg = box_mean(bg, band & np.isfinite(bg), smooth_px) if smooth_px > 0 else bg
     band &= np.isfinite(bg)
@@ -186,18 +189,41 @@ def seam_band(
     return (band, bg, width, dict(edges=disc, ref=ref)) if return_info else (band, bg, width)
 
 
-def background_colour_fill(rgb_u8: np.ndarray, band: np.ndarray, ref: np.ndarray, steps: int) -> np.ndarray:
+def colour_reference(ref: np.ndarray, edges: np.ndarray, object_mask: np.ndarray | None, backoff_px: int, mask_px: int) -> np.ndarray:
+    """Far-side pixels that are safe to take colours from.
+
+    SHARP's depth edge and the object's colour edge need not line up: when the depth jump sits a few px
+    inside the object's outline, the first "far" pixels still show the object (ghost colours). So step
+    backoff_px away from the depth edge, and stay mask_px outside the parsed object masks.
+    """
+    out = ref & ~dilate(edges, backoff_px) if backoff_px > 0 and edges.any() else ref.copy()
+    if object_mask is not None and object_mask.any():
+        out &= ~(dilate(object_mask, mask_px) if mask_px > 0 else object_mask)
+    return out
+
+
+def background_colour_fill(
+    rgb_u8: np.ndarray, band: np.ndarray, ref: np.ndarray, steps: int, through: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     """Colour the band from the far (background) side only: ring-by-ring spread of the ref pixels' colours.
 
     LaMa on a thin band on the object's own surface sees mostly the object and paints it back (ghost);
     the band's points sit at background depth, so they must carry background colour.
+    The colours spread through `through` (the raw band before any filtering, plus the gap left by the
+    reference backoff), so pixels the 0-deg alpha filter kept deep inside the object are still reached.
+    Returns (image, coloured): band pixels the spread never reached are NOT coloured (the caller drops
+    them) - falling back to the original colour is exactly the object colour, i.e. the ghost.
     """
     out = rgb_u8.copy()
     known = ref & ~band
+    target = (band if through is None else (through | band)) & ~known
+    coloured = band.copy()
     for c in range(3):
-        g = grow_fill(rgb_u8[..., c].astype(np.float64), known, band, steps)
-        out[..., c] = np.where(band & np.isfinite(g), np.clip(np.round(np.nan_to_num(g)), 0, 255), rgb_u8[..., c]).astype(np.uint8)
-    return out
+        g = grow_fill(rgb_u8[..., c].astype(np.float64), known, target, steps)
+        ok = band & np.isfinite(g)
+        coloured &= ok
+        out[..., c] = np.where(ok, np.clip(np.round(np.nan_to_num(g)), 0, 255), rgb_u8[..., c]).astype(np.uint8)
+    return out, coloured
 
 
 def colour_check(rgb_u8: np.ndarray, filled_u8: np.ndarray, band: np.ndarray, ref: np.ndarray, radius: int) -> dict:
