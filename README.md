@@ -36,6 +36,15 @@ flowchart LR
 
 ---
 
+## SHARP_DEMO 分層補全（`--bg-mode layered`）
+
+`demo_steps/` 實作 demo 的 8 步：SHARP → Qwen3.5 + SAM 2.1 讀圖 → 依形狀修深度與遠景層 → 繞重力軸 ±12° → 切斷橡皮膜 → 預測露出區域 → FLUX.1 Fill 整張畫布（A 外擴、B 移除物件）→ 補出像素取後方深度直接合併。詳見 [RUN_DEMO.md](RUN_DEMO.md)。
+
+```bash
+python run_unified_pipeline.py --image photo.jpg --preset demo -o outputs/photo_demo
+python -m pytest tests -q   # CPU 單元測試
+```
+
 ## 快速開始
 
 ### 1. 環境安裝

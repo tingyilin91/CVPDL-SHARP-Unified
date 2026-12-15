@@ -1,0 +1,283 @@
+"""Steps 3-8 on plain numpy arrays (no GPU, no SHARP import) so the whole flow is testable.
+
+`layered_pipeline.py` converts SHARP's Gaussians3D to/from these arrays.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import asdict, dataclass, field
+from typing import Callable
+
+import numpy as np
+
+from . import TAG_FAR_FIELD, TAG_G0, TAG_GENERATED
+from .camera_path import gravity_or_default, orbit_poses
+from .canvas_inpaint import CanvasCompleter, make_outpaint_canvas
+from .geometry import dilate, front_surface_ids, intrinsics, mask_boundary_points, project, zbuffer_depth
+from .layer_lift import extrapolate_canvas_depth, fill_back_depth, lift_pixels
+from .reveal import back_layer_reveal, footprint_radius_px, outpaint_margins
+from .rubber_sheet import cut_rubber_sheet, orbit_baseline
+from .scene_parse import SceneLayout
+from .shape_depth import (
+    choose_normal,
+    disc_normal_candidates,
+    ellipse_conic,
+    fit_ellipse,
+    fit_plane_ransac,
+    plane_offset_for_normal,
+    push_to_far,
+    snap_to_plane_along_rays,
+)
+
+
+@dataclass
+class LayeredConfig:
+    shape_depth: bool = True
+    far_field: bool = True
+    far_factor: float = 8.0  # far depth = far_factor * 95th-percentile depth of the rest
+    max_rel_change: float = 0.3  # per-point depth change allowed when snapping to a shape
+    front_tol: float = 0.06
+    orbit_deg: float = 12.0
+    orbit_samples: int = 6
+    cut_rubber_sheet: bool = True
+    rubber_window: int = 3
+    rubber_cap_px: float = 2.0
+    min_shift_px: float = 1.0
+    back_layer: bool = True
+    outpaint: bool = True
+    outpaint_pad: int = 8
+    obj_dilate: int = 4
+    seeds: tuple[int, ...] = (0, 1)
+    gen_color_fix: bool = True
+    gen_scale_mult: float = 0.6
+    dedup_ratio: float = 0.03  # of median scene depth (James's 3% dedup)
+
+
+@dataclass
+class SceneArrays:
+    means: np.ndarray
+    scales: np.ndarray
+    quats: np.ndarray
+    colors: np.ndarray  # linear RGB
+    opacities: np.ndarray
+    f_px: float
+    width: int
+    height: int
+
+    @property
+    def K(self) -> np.ndarray:
+        return intrinsics(self.f_px, self.width, self.height)
+
+
+@dataclass
+class LayeredResult:
+    scene: SceneArrays
+    tags: np.ndarray
+    report: dict
+    images: dict = field(default_factory=dict)  # debug images / masks
+
+
+DedupFn = Callable[[np.ndarray, np.ndarray, float], np.ndarray]  # (existing, cand, min_dist) -> keep mask
+PriorFn = Callable[[np.ndarray], np.ndarray]  # rgb canvas -> relative inverse depth (same HxW)
+
+
+def grid_dedup(existing: np.ndarray, cand: np.ndarray, min_dist: float) -> np.ndarray:
+    """Approximate dedup without scipy: drop candidates sharing a min_dist voxel (or neighbour) with existing points."""
+    if min_dist <= 0 or len(existing) == 0 or len(cand) == 0:
+        return np.ones(len(cand), dtype=bool)
+    cell = min_dist
+    e = np.floor(existing / cell).astype(np.int64)
+    c = np.floor(cand / cell).astype(np.int64)
+    off = e.min(0) - 2
+    e -= off
+    c -= off
+    span = int(max(e.max(), c.max(initial=0))) + 3
+
+    def key(a):
+        return (a[:, 0] * span + a[:, 1]) * span + a[:, 2]
+
+    ek = np.unique(key(e))
+    hit = np.zeros(len(cand), dtype=bool)
+    for dx in (-1, 0, 1):
+        for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                hit |= np.isin(key(c + np.array([dx, dy, dz])), ek)
+    return ~hit
+
+
+def _fix_shapes(scene: SceneArrays, layout: SceneLayout, masks: list[np.ndarray], gravity: np.ndarray, tags: np.ndarray, cfg: LayeredConfig, rep: dict):
+    K, W, H = scene.K, scene.width, scene.height
+    rep["shape_fix"] = []
+    for it, m in zip(layout.items, masks):
+        if it.kind == "far":
+            continue
+        ids = front_surface_ids(scene.means, K, W, H, m, tol=cfg.front_tol)
+        ids = ids[tags[ids] == TAG_G0]
+        if len(ids) < 50:
+            continue
+        pts = scene.means[ids]
+        entry = dict(label=it.label, shape=it.shape, n=int(len(ids)))
+        if it.shape == "disc":
+            outline = mask_boundary_points(m)
+            if len(outline) < 12:
+                continue
+            cands = disc_normal_candidates(ellipse_conic(fit_ellipse(outline)), K)
+            g = gravity / np.linalg.norm(gravity)
+            n = min(cands, key=lambda c: abs(c @ g)) if it.upright else max(cands, key=lambda c: abs(c @ g))
+            d = plane_offset_for_normal(pts, n)
+            new, scl, ratio = snap_to_plane_along_rays(pts, scene.scales[ids], n, d, cfg.max_rel_change)
+            scene.means[ids], scene.scales[ids] = new, scl
+            entry.update(method="ellipse", moved=int((ratio != 1.0).sum()))
+        elif it.shape in ("plane", "box") or it.kind == "surface":
+            thresh = 0.02 * float(np.median(pts[:, 2]))
+            remaining = np.arange(len(ids))
+            moved = 0
+            for _ in range(3 if it.shape == "box" else 1):  # a box shows up to 3 faces
+                if len(remaining) < 50:
+                    break
+                try:
+                    n, d, inl = fit_plane_ransac(pts[remaining], thresh=thresh, iters=200, seed=0, min_inlier_frac=0.2)
+                except ValueError:
+                    break
+                band = remaining[np.abs(pts[remaining] @ n + d) < 3 * thresh]
+                sel = ids[band]
+                new, scl, ratio = snap_to_plane_along_rays(scene.means[sel], scene.scales[sel], n, d, cfg.max_rel_change)
+                scene.means[sel], scene.scales[sel] = new, scl
+                moved += int((ratio != 1.0).sum())
+                remaining = remaining[~inl]
+            entry.update(method="ransac_plane", moved=moved)
+        else:
+            entry.update(method="none")
+        rep["shape_fix"].append(entry)
+
+
+def _far_field(scene: SceneArrays, layout: SceneLayout, masks: list[np.ndarray], tags: np.ndarray, rep: dict, cfg: LayeredConfig) -> float | None:
+    far = np.zeros((scene.height, scene.width), dtype=bool)
+    for it, m in zip(layout.items, masks):
+        if it.kind == "far":
+            far |= m
+    if not far.any():
+        return None
+    uv, z = project(scene.means, scene.K)
+    u = np.round(uv[:, 0]).astype(np.int64)
+    v = np.round(uv[:, 1]).astype(np.int64)
+    inb = (z > 1e-6) & (u >= 0) & (u < scene.width) & (v >= 0) & (v < scene.height)
+    ids = np.nonzero(inb)[0]
+    sel = ids[far[v[ids], u[ids]] & (tags[ids] == TAG_G0)]
+    rest = np.setdiff1d(np.nonzero(z > 1e-6)[0], sel)
+    if len(sel) == 0 or len(rest) == 0:
+        return None
+    far_depth = cfg.far_factor * float(np.percentile(z[rest], 95))
+    scene.means[sel], scene.scales[sel] = push_to_far(scene.means[sel], scene.scales[sel], far_depth)
+    tags[sel] = TAG_FAR_FIELD
+    rep["far_field"] = dict(n=int(len(sel)), depth=far_depth)
+    return far_depth
+
+
+def _append(scene: SceneArrays, tags: np.ndarray, g: dict, tag: np.ndarray | int):
+    scene.means = np.r_[scene.means, g["means"]]
+    scene.scales = np.r_[scene.scales, g["scales"]]
+    scene.quats = np.r_[scene.quats, g["quats"]]
+    scene.colors = np.r_[scene.colors, g["colors"]]
+    scene.opacities = np.r_[scene.opacities, g["opacities"]]
+    t = np.full(len(g["means"]), tag, dtype=np.int64) if np.isscalar(tag) else np.asarray(tag, dtype=np.int64)
+    return np.r_[tags, t]
+
+
+def _subset(g: dict, keep: np.ndarray) -> dict:
+    return {k: v[keep] for k, v in g.items()}
+
+
+def run_layered_core(
+    scene: SceneArrays,
+    rgb_u8: np.ndarray,
+    layout: SceneLayout,
+    masks: list[np.ndarray],
+    completer: CanvasCompleter | None,
+    pivot: np.ndarray,
+    gravity: np.ndarray | None = None,
+    cfg: LayeredConfig | None = None,
+    tags: np.ndarray | None = None,
+    prior_fn: PriorFn | None = None,
+    dedup_fn: DedupFn | None = None,
+) -> LayeredResult:
+    cfg = cfg or LayeredConfig()
+    dedup_fn = dedup_fn or grid_dedup
+    t0 = time.time()
+    W, H, K = scene.width, scene.height, scene.K
+    tags = np.zeros(len(scene.means), dtype=np.int64) if tags is None else np.asarray(tags, dtype=np.int64).copy()
+    g = gravity_or_default(gravity)
+    rep: dict = dict(config=asdict(cfg), gravity=g.tolist(), pivot=np.asarray(pivot).tolist())
+    images: dict = {}
+
+    # Step 3: shape-based depth fix + far-field layer
+    far_depth = _far_field(scene, layout, masks, tags, rep, cfg) if cfg.far_field else None
+    if cfg.shape_depth:
+        _fix_shapes(scene, layout, masks, g, tags, cfg, rep)
+
+    # Step 4: camera path
+    poses = [w for _, w in orbit_poses(pivot, g, cfg.orbit_deg, cfg.orbit_samples)]
+    rep["orbit_yaws"] = [y for y, _ in orbit_poses(pivot, g, cfg.orbit_deg, cfg.orbit_samples)]
+
+    # Step 5: cut rubber sheet (never on the far field or Stage-1 foreground)
+    if cfg.cut_rubber_sheet:
+        base = orbit_baseline(np.asarray(pivot), cfg.orbit_deg)
+        new_m, new_s, cut = cut_rubber_sheet(
+            scene.means, scene.scales, K, W, H, base, cfg.rubber_window, cfg.min_shift_px, cfg.rubber_cap_px, eligible=tags == TAG_G0
+        )
+        scene.means, scene.scales = new_m, new_s
+        rep["rubber_sheet"] = dict(baseline=base, n_cut=int(len(cut)))
+
+    # Step 6: what the path reveals
+    near = tags != TAG_FAR_FIELD
+    depth_front = zbuffer_depth(scene.means[near], K, W, H)
+    depth_full = fill_back_depth(depth_front, ~np.isfinite(depth_front))
+    obj = np.zeros((H, W), dtype=bool)
+    for it, m in zip(layout.items, masks):
+        if it.kind == "object":
+            obj |= m
+    obj = dilate(obj, cfg.obj_dilate) if obj.any() else obj
+    back_depth = fill_back_depth(depth_full, obj, rel_eps=0.02) if obj.any() else depth_full
+    radius = footprint_radius_px(scene.means, scene.scales, scene.f_px)
+    revealed = np.zeros((H, W), dtype=bool)
+    if cfg.back_layer and obj.any():
+        revealed = back_layer_reveal(scene.means, radius, back_depth, obj, K, W, H, poses)
+    margins = dict(left=0, right=0, top=0, bottom=0)
+    if cfg.outpaint:
+        edge = np.r_[depth_full[:, :4].ravel(), depth_full[:, -4:].ravel(), depth_full[:4].ravel(), depth_full[-4:].ravel()]
+        edge = edge[np.isfinite(edge)]
+        margins = outpaint_margins(K, W, H, poses, float(np.median(edge)), pad=cfg.outpaint_pad)
+    rep.update(revealed_px=int(revealed.sum()), object_px=int(obj.sum()), margins=margins)
+    images.update(object_mask=obj, revealed_mask=revealed)
+
+    # Steps 7-8: generate background, lift with back-layer depth, merge
+    med_depth = float(np.median(scene.means[near, 2][scene.means[near, 2] > 0]))
+    min_dist = cfg.dedup_ratio * med_depth
+    prompt = layout.background or "the background scene, photorealistic, matching lighting"
+    n_before = len(scene.means)
+    if completer is not None and revealed.any():
+        img_b, info_b = completer.complete(rgb_u8, obj, prompt)
+        images["inpaint_B_object_removed"] = img_b
+        gb = lift_pixels(img_b, back_depth, revealed, K, scale_mult=cfg.gen_scale_mult)
+        keep = dedup_fn(scene.means, gb["means"], min_dist)
+        tags = _append(scene, tags, _subset(gb, keep), TAG_GENERATED)
+        rep["layer_B"] = dict(info_b, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()))
+    if completer is not None and any(margins.values()):
+        canvas, cmask = make_outpaint_canvas(rgb_u8, margins)
+        edges = "; ".join(f"{k}: {v}" for k, v in layout.edges.items() if v)
+        img_a, info_a = completer.complete(canvas, cmask, prompt + (f". Beyond the frame: {edges}" if edges else ""))
+        images["inpaint_A_outpaint"] = img_a
+        prior = prior_fn(img_a) if prior_fn is not None else None
+        depth_all = zbuffer_depth(scene.means[: n_before], K, W, H)  # includes the far field
+        depth_all = fill_back_depth(depth_all, ~np.isfinite(depth_all))
+        cdepth, Kc = extrapolate_canvas_depth(depth_all, margins, K, prior_inv_depth=prior)
+        ga = lift_pixels(img_a, cdepth, cmask, Kc, scale_mult=cfg.gen_scale_mult)
+        keep = dedup_fn(scene.means, ga["means"], min_dist)
+        ga = _subset(ga, keep)
+        tag_a = np.where((far_depth is not None) & (ga["means"][:, 2] >= 0.9 * (far_depth or np.inf)), TAG_FAR_FIELD, TAG_GENERATED)
+        tags = _append(scene, tags, ga, tag_a)
+        rep["layer_A"] = dict(info_a, n_lifted=int(keep.sum()), canvas_hw=list(canvas.shape[:2]))
+    rep["n_added"] = int(len(scene.means) - n_before)
+    rep["seconds"] = round(time.time() - t0, 2)
+    return LayeredResult(scene=scene, tags=tags, report=rep, images=images)

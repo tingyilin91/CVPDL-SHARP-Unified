@@ -50,7 +50,12 @@ PARTS = ["cup.z01", "cup.z02", "cup.z03", "cup.zip"]
 # ---------------------------------------------------------------------------
 # WildRGB-D scene loading (identical pose & target selection to sharp-side-completion)
 # ---------------------------------------------------------------------------
-def load_wildrgbd_scene(z: RemoteSplitZip, scene: str, cache: Path) -> dict:
+def angle_tolerance(target_angle: float) -> float:
+    """±7.5° for the original 15°+ targets; tighter for small angles so 5° never picks the input frame."""
+    return ANGLE_TOL if target_angle >= 15 else max(1.0, 0.3 * float(target_angle))
+
+
+def load_wildrgbd_scene(z: RemoteSplitZip, scene: str, cache: Path, target_angles: list[float] | None = None) -> dict:
     root = f"cup/{scene}"
     meta = json.loads(z.read(f"{root}/metadata"))
     k = np.array(meta["K"]).reshape(3, 3).T  # stored column-major
@@ -82,9 +87,9 @@ def load_wildrgbd_scene(z: RemoteSplitZip, scene: str, cache: Path) -> dict:
     d0 = view_dir(fid0)
     angles = {fid: float(np.degrees(np.arccos(np.clip(view_dir(fid) @ d0, -1, 1)))) for fid in poses}
     targets = []
-    for a in TARGET_ANGLES:
-        fid, ang = min(angles.items(), key=lambda kv: abs(kv[1] - a))
-        if abs(ang - a) <= ANGLE_TOL:
+    for a in target_angles or TARGET_ANGLES:
+        fid, ang = min(((f, x) for f, x in angles.items() if f != fid0), key=lambda kv: abs(kv[1] - a))
+        if abs(ang - a) <= angle_tolerance(a):
             targets.append(dict(target_angle=a, angle=ang, fid=fid))
 
     input_png = cache / scene / "rgb" / f"{fid0:05d}.png"
@@ -234,7 +239,11 @@ def render_target_view(
     return white_t.numpy(), (alpha_t.numpy() > 0.5)
 
 
-def summarize(results: dict, out_dir: Path, method_names: list[str]) -> None:
+def summarize(results: dict, out_dir: Path, method_names: list[str], target_angles: list[float] | None = None) -> None:
+    if target_angles is None:
+        seen = {r["target_angle"] for s in results.values() for r in s["targets"]}
+        target_angles = sorted(seen) if seen else TARGET_ANGLES
+
     def build_table(scope_key: str, title: str) -> list[str]:
         lines = [
             f"### {title}",
@@ -242,7 +251,7 @@ def summarize(results: dict, out_dir: Path, method_names: list[str]) -> None:
             "| target angle | n | method | PSNR ↑ | SSIM ↑ | LPIPS ↓ | DISTS ↓ | coverage ↑ |",
             "|---|---|---|---|---|---|---|---|",
         ]
-        for a in TARGET_ANGLES:
+        for a in target_angles:
             recs = [r for s in results.values() for r in s["targets"] if r["target_angle"] == a]
             if not recs:
                 continue

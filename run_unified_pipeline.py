@@ -36,6 +36,9 @@ from compare_plys_wildrgbd import _render_multi_orbit_mp4
 from cvpdl_utils import squeeze_gs
 from fg_side_completion import ForegroundCompletionResult, run_foreground_side_completion
 from run_multiview_pipeline import _estimate_scene_pivot, _load_sharp_predictor, run_multiview_pipeline
+from demo_steps.cli import apply_preset, build_configs, demo_options, pop_demo_kwargs
+from demo_steps.core import LayeredConfig
+from demo_steps.layered_pipeline import DemoModelConfig, run_layered_completion
 
 LOGGER = logging.getLogger(__name__)
 
@@ -88,6 +91,10 @@ def run_unified_pipeline(
     refine_fg_colors: bool = False,
     render_orbit_compare: bool = True,
     demo_yaw_range: float = 60.0,
+    bg_mode: str = "recursive",
+    layered_cfg: LayeredConfig | None = None,
+    model_cfg: DemoModelConfig | None = None,
+    reparse: bool = False,
 ) -> UnifiedPipelineResult:
     """Execute Stage 1 (FG) -> Stage 2 (BG) -> Stage 3 (Joint gsplat) on `g0`."""
     device = g0.mean_vectors.device
@@ -135,9 +142,30 @@ def run_unified_pipeline(
     # Stage 2 & 3: Background Disocclusion Repair + Unified Joint gsplat Refinement
     # ------------------------------------------------------------------
     bg_report = None
+    layered_report = None
     g_final = g_stage1
 
-    if enable_bg:
+    if enable_bg and bg_mode == "layered":
+        LOGGER.info("========== [Stage 2 layered] SHARP_DEMO steps 2-8 (parse, shape depth, ±%.0f° path, rubber sheet, reveal, FLUX canvas, back-layer lift) ==========",
+                    (layered_cfg or LayeredConfig()).orbit_deg)
+        t_bg = time.time()
+        g_final, _tags, pivot_l, layered_report = run_layered_completion(
+            g_in=g_stage1,
+            meta=meta,
+            rgb0=rgb0,
+            output_dir=output_dir / "stage2_layered",
+            cfg=layered_cfg or LayeredConfig(),
+            mcfg=model_cfg or DemoModelConfig(),
+            base_tags=base_tags,
+            object_mask_np=active_obj_mask,
+            pivot_override=pivot_override,
+            reparse=reparse,
+        )
+        if pivot_override is None:
+            pivot_override = pivot_l
+        timings["stage2_layered"] = round(time.time() - t_bg, 2)
+        LOGGER.info("[Stage 2 layered] 不跑 Stage 3 gsplat 微調（demo 直接合併）；新增 %d 顆 Gaussian", layered_report["n_added"])
+    elif enable_bg:
         LOGGER.info("========== [Stage 2 & 3] Background Disocclusion (CVPDL) + Joint gsplat ==========")
         t_bg = time.time()
         g_final, bg_report = run_multiview_pipeline(
@@ -201,7 +229,8 @@ def run_unified_pipeline(
             methods_vid["+FG (Zero123++)"] = fg_res.g_fg
             order.append("+FG (Zero123++)")
         if enable_bg:
-            label = f"+FG+BG ({inpaint_backend})" if enable_fg else f"+BG ({inpaint_backend})"
+            tag = "layered FLUX" if bg_mode == "layered" else inpaint_backend
+            label = f"+FG+BG ({tag})" if enable_fg else f"+BG ({tag})"
             methods_vid[label] = g_final
             order.append(label)
 
@@ -222,7 +251,8 @@ def run_unified_pipeline(
         "stem": stem,
         "enable_fg": enable_fg,
         "enable_bg": enable_bg,
-        "inpaint_backend": inpaint_backend if enable_bg else None,
+        "bg_mode": bg_mode if enable_bg else None,
+        "inpaint_backend": inpaint_backend if (enable_bg and bg_mode == "recursive") else ("flux" if enable_bg else None),
         "view_mode": view_mode,
         "orbit_yaws": orbit_yaws,
         "refine_fg_colors": refine_fg_colors,
@@ -234,6 +264,7 @@ def run_unified_pipeline(
         },
         "stage1_align_metrics": fg_res.align_metrics if fg_res is not None else None,
         "stage2_bg_summary": bg_report["fusion_summary"] if bg_report is not None else None,
+        "stage2_layered_summary": {k: v for k, v in layered_report.items() if k not in ("layout", "config")} if layered_report else None,
         "timings_sec": timings,
     }
     (output_dir / "unified_summary.json").write_text(
@@ -290,7 +321,10 @@ def run_unified_pipeline(
 @click.option("--refine-fg-colors/--freeze-fg-colors", default=False, show_default=True, help="微調時是否對 Stage-1 前景做極輕量調色 (lr=0.002)")
 @click.option("--render-video/--no-render-video", default=True, show_default=True)
 @click.option("--demo-yaw-range", type=float, default=60.0, show_default=True)
+@demo_options
+@click.pass_context
 def main(
+    ctx: click.Context,
     image: Path,
     sharp_ckpt: Path | None,
     focal_px: float | None,
@@ -321,8 +355,13 @@ def main(
     refine_fg_colors: bool,
     render_video: bool,
     demo_yaw_range: float,
+    **demo_kw,
 ):
     logging_utils.configure(logging.INFO)
+    pre = apply_preset(ctx, dict(demo_kw, enable_fg=enable_fg, demo_yaw_range=demo_yaw_range))
+    enable_fg, demo_yaw_range = pre.pop("enable_fg"), pre.pop("demo_yaw_range")
+    demo_kw = pop_demo_kwargs(pre)
+    layered_cfg, model_cfg = build_configs(demo_kw)
     if not torch.cuda.is_available():
         LOGGER.error("本統一管線需要 CUDA GPU。")
         raise SystemExit(1)
@@ -386,6 +425,10 @@ def main(
         refine_fg_colors=refine_fg_colors,
         render_orbit_compare=render_video,
         demo_yaw_range=demo_yaw_range,
+        bg_mode=demo_kw["bg_mode"],
+        layered_cfg=layered_cfg,
+        model_cfg=model_cfg,
+        reparse=demo_kw["reparse"],
     )
     LOGGER.info("全部完成！耗時: %s", json.dumps(res.report["timings_sec"], ensure_ascii=False))
 
