@@ -166,7 +166,8 @@ def seam_band(
     disc = depth_jumps(dm, f_px, baseline, min_shift_px, jump_radius, jump_ratio, curv_ratio)
     if not disc.any():
         out = (np.zeros(shape, bool), np.full(shape, np.nan), 0)
-        return out + (dict(edges=disc, ref=np.zeros(shape, bool)),) if return_info else out
+        empty = np.full(shape, np.nan)
+        return out + (dict(edges=disc, ref=np.zeros(shape, bool), near=empty, far=empty.copy()),) if return_info else out
     lo, hi = local_min_max(dm, jump_radius)
     with np.errstate(invalid="ignore", divide="ignore"):
         shift = np.where(disc, parallax_px(lo, hi, f_px, baseline), 0.0)
@@ -186,7 +187,13 @@ def seam_band(
     bg = box_mean(bg, band & np.isfinite(bg), smooth_px) if smooth_px > 0 else bg
     band &= np.isfinite(bg)
     bg = np.where(band, bg * (1.0 + depth_bias), np.nan)
-    return (band, bg, width, dict(edges=disc, ref=ref)) if return_info else (band, bg, width)
+    if not return_info:
+        return band, bg, width
+    steps = width + int(ref_extra_px) + 1
+    with np.errstate(invalid="ignore"):  # each edge's near and far surface depth, spread over its zone
+        near = grow_fill(np.where(disc, lo, 0.0), disc & np.isfinite(lo), zone_ref, steps)
+        far = grow_fill(np.where(disc, hi, 0.0), disc & np.isfinite(hi), zone_ref, steps)
+    return band, bg, width, dict(edges=disc, ref=ref, near=near, far=far)
 
 
 def colour_reference(ref: np.ndarray, edges: np.ndarray, object_mask: np.ndarray | None, backoff_px: int, mask_px: int) -> np.ndarray:

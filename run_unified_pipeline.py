@@ -45,7 +45,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 @torch.no_grad()
-def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: dict, out_dir: Path) -> dict:
+def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: dict, out_dir: Path, variants: dict | None = None) -> dict:
     """gsplat alpha at the two ends of the planned path (black = nothing rendered).
 
     The z-buffer hole maps in layered_report miss thin or sparse coverage that gsplat shows as streaks.
@@ -91,12 +91,34 @@ def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: d
         diff = np.abs(zero_view[names[0]].astype(np.int16) - zero_view[names[1]].astype(np.int16)).max(axis=-1)
         cv2.imwrite(str(out_dir / "zero_view_diff.png"), np.clip(diff * 10, 0, 255).astype(np.uint8))
         LOGGER.info("0° 與 SHARP 的差異：%s", result["zero_view_diff"])
+    if variants:
+        result["variants"] = _variant_metrics(
+            {"SHARP": methods[names[0]], **variants}, renderer, intr, w, h, piv, grav, deg, layered_report, out_dir, device
+        )
     (out_dir / "coverage_gsplat.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     LOGGER.info(
         "gsplat 覆蓋率（alpha<0.5 的像素）：%s",
         {m: {k: v["low_alpha_px"] for k, v in r.items()} for m, r in result.items() if m in methods},
     )
     return result
+
+@torch.no_grad()
+def _variant_metrics(methods: dict, renderer, intr, w: int, h: int, piv, grav, deg: float, layered_report: dict, out_dir: Path, device) -> dict:
+    """gsplat renders for demo_steps.coverage.variant_metrics (numpy, tested on CPU)."""
+    from demo_steps.camera_path import video_w2c
+    from demo_steps.coverage import variant_metrics
+
+    def render(g, yaw):
+        w2c = torch.as_tensor(video_w2c(piv, grav, yaw), dtype=torch.float32, device=device)
+        out = renderer(g, extrinsics=w2c[None], intrinsics=intr[None], image_width=w, image_height=h)
+        rgb = (out.color[0].permute(1, 2, 0).clamp(0, 1) * 255.0).byte().cpu().numpy()
+        return rgb, out.alpha[0].squeeze().float().cpu().numpy()
+
+    edges_png = out_dir / "seam_edges.png"
+    edges = cv2.imread(str(edges_png), cv2.IMREAD_GRAYSCALE) > 127 if edges_png.exists() else None
+    return variant_metrics(methods, render, edges, int((layered_report.get("seam") or {}).get("width_px") or 10),
+                           layered_report.get("margins") or {}, deg, h, w)
+
 
 @dataclass
 class UnifiedPipelineResult:
@@ -199,6 +221,7 @@ def run_unified_pipeline(
     bg_report = None
     layered_report = None
     g_final = g_stage1
+    variants: dict = {}  # minimal mode: no_seam / A_only / A_B, rendered side by side
 
     if enable_bg and bg_mode == "layered":
         LOGGER.info("========== [Stage 2 layered] SHARP_DEMO steps 2-8 (parse, shape depth, ±%.0f° path, rubber sheet, reveal, FLUX canvas, back-layer lift) ==========",
@@ -219,6 +242,7 @@ def run_unified_pipeline(
             object_mask_np=active_obj_mask,
             pivot_override=pivot_override,
             reparse=reparse,
+            variants_out=variants,
         )
         if (model_cfg or DemoModelConfig()).offload_sharp and sharp_net is not None:
             sharp_net.to(g0.mean_vectors.device)  # back for the next image (eval loops over scenes)
@@ -296,6 +320,10 @@ def run_unified_pipeline(
             methods_vid[label] = g_final
             order.append(label)
         w2c_fn = None
+        if variants:  # one video: SHARP and the three variants
+            labels = {"no_seam": "no seam (outpaint only)", "A_only": "A: generated seam", "A_B": "A+B: streaks removed"}
+            methods_vid = {"SHARP": g0, **{labels.get(k, k): g for k, g in variants.items()}}
+            order = list(methods_vid)
         if layered_report is not None:
             # diagnostic panel: only the generated points (tag 3), and the same gravity-axis path
             # that step 6 planned the reveal for (make_orbit_w2c turns about the camera y axis)
@@ -304,7 +332,7 @@ def run_unified_pipeline(
             from demo_steps.camera_path import video_w2c
 
             gen = (_tags == TAG_GENERATED).to(g_final.mean_vectors.device)
-            if bool(gen.any()):
+            if bool(gen.any()) and not variants:
                 methods_vid["filled only (tag 3)"] = subset_gs(g_final, gen)
                 order.append("filled only (tag 3)")
             piv_np = pivot.detach().cpu().numpy().astype(np.float64)
@@ -327,7 +355,7 @@ def run_unified_pipeline(
     coverage = None
     if layered_report is not None:
         coverage = _gsplat_coverage(
-            {"SHARP": g0, "ours": g_final}, meta, pivot, layered_report, output_dir / "stage2_layered"
+            {"SHARP": g0, "ours": g_final}, meta, pivot, layered_report, output_dir / "stage2_layered", variants=variants or None
         )
 
     timings["total"] = round(time.time() - t_all, 2)

@@ -116,6 +116,10 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb-min -
   取色離深度斷層至少 6 px（`seam_ref_backoff_px`），並避開物件遮罩外擴 6 px（`seam_ref_mask_px`，SHARP 的深度斷層和顏色輪廓可能差 3–5 px）。
   顏色從過濾前的原始細帶傳過去，所以 0° 過濾後留在物體內側的點也拿得到背景色；傳不到的點直接丟掉（`seam.n_unreached`），不再沿用原圖顏色。
   `summary.txt` 的 `seam colour ref` 一行印 `ref_px`、`colour_ref_px`、`n_unreached`。
+- v6（`demo-8gb-min` 預設）：
+  - A：細帶顏色改用 LaMa 生成的背景（遮掉物件外擴 6 px 和細帶，`--seam-color generated`），細帶點大小不超過旁邊 SHARP 背景點（`--seam-scale-mult 1.0 --seam-scale-match`）。
+  - B：刪掉兩種會變點狀拉絲的 SHARP 點（`--streak-remove`）：深度斷層間隙裡、或沿深度拉長跨過間隙的點，只刪 0° 被前面不透明點完全擋住的；以及整個足跡都在畫框外的點。`layered_report.json` 的 `streaks` 記數量，`streaks_removed.png` 是位置。
+  - C：同一次跑出三個版本（`--compare-variants`）：`no_seam`（只補畫框外）、`A_only`、`A_B`。影片是 SHARP 加這三個並排；`coverage_gsplat.json` 的 `variants` 和 `summary.txt` 每個版本一行：±12° 低 alpha、0° 變動、深度斷層附近和畫框邊條的拉絲指標（`hf`＝灰階 Laplacian 平均，越低越平滑；`holes`＝alpha<0.5 的像素）。最終 .ply 是 `A_B`。
 - 細帶占畫面超過 30%（`--seam-max-frac`，杯子照片斷層正確時是 21%）時，`layered_report.json` 的 `warnings` 會記一筆。
 - 0° 不透出：細帶點只放在 SHARP 自己的點在前面累積不透明度 ≥ 0.998 的地方（`--seam-min-alpha`，含周圍 3 px），
   `seam.zero_view_est` 是估計的 0° 受影響像素；`layer_A.border_soft_px` 是畫框邊 2 px 內 SHARP 半透明的像素
@@ -126,7 +130,7 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb-min -
   （`width_px`、`band_px`、`n_lifted`）、`coverage_gsplat.json` 的 `zero_view_diff`（0° 時和 SHARP 的差，應為 0）、`zero_view_diff.png`。
 - 一鍵執行（筆電，Anaconda Prompt、`conda activate sharp`、cd 到 repo）：`scripts\run_min_cup.cmd`。
   先設好 VS 2022 x64（依序試 Program Files 與 Program Files (x86) 下的 Community/Professional/Enterprise/BuildTools，找不到 `cl.exe` 就停）與 CUDA 12.6（找不到 `nvcc.exe` 就停）、`USE_HUB_KERNELS=NO`，
-  再跑 pytest、複製 `outputs\teaser_cup_8gb_lama` 的場景快取、跑杯子到 `outputs\teaser_cup_8gb_min5`，
+  再跑 pytest、複製 `outputs\teaser_cup_8gb_lama` 的場景快取、跑杯子到 `outputs\teaser_cup_8gb_min6`，
   最後只印精簡結果並存成 `summary.txt`。
 - 限制：SHARP 輪廓半透明的地方不補點，所以 ±12° 時輪廓旁可能留幾個像素的細縫。細帶最寬 20 px，前後深度差很大（±12° 視差超過 20 px）的地方仍可能有細縫。
 

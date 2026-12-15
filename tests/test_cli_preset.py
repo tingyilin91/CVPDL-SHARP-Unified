@@ -66,4 +66,4 @@ def test_min_preset_leaves_sharp_alone():
     c = _run(["--preset", "demo-8gb-min"])["cfg"]
     assert not (c.shape_depth or c.far_field or c.cut_rubber_sheet or c.back_layer or c.edge_band)
     assert c.seam_fill and c.gen_scale_mult == 1.5 and c.outpaint_smooth_px > 0 and c.remove_with == "lama"
-    assert c.outpaint_edge_guard and c.seam_color == "background"
+    assert c.outpaint_edge_guard and c.seam_color == "generated"  # v6: LaMa background with objects masked (v4: "background")

@@ -50,3 +50,47 @@ def zero_view_regions(img_sharp, img_ours, seam_mask=None, border_px: int = 4, s
         changed_px_seam=int((changed & seam).sum()),
         changed_px_other=int((changed & ~border & ~seam).sum()),
     )
+
+
+def band_metrics(rgb_u8: np.ndarray, alpha: np.ndarray, region: np.ndarray, thresh: float = 0.5) -> dict:
+    """Streak proxy without ground truth, inside `region` of a rendered view.
+
+    low_alpha: px with alpha < thresh (holes). hf: mean |4-neighbour Laplacian| of the grey image
+    (0-255): dotted streaks raise it, a smooth generated background lowers it.
+    """
+    g = np.asarray(rgb_u8, dtype=np.float64).mean(axis=-1)
+    p = np.pad(g, 1, mode="edge")
+    lap = np.abs(4 * g - p[:-2, 1:-1] - p[2:, 1:-1] - p[1:-1, :-2] - p[1:-1, 2:])
+    r = np.asarray(region, bool)
+    if not r.any():
+        return dict(low_alpha=0, hf=0.0)
+    return dict(low_alpha=int((np.asarray(alpha)[r] < thresh).sum()), hf=round(float(lap[r].mean()), 2))
+
+
+def variant_metrics(methods: dict, render, edges: np.ndarray | None, width_px: int, margins: dict, deg: float, height: int, width: int) -> dict:
+    """Per variant (the first is the reference, SHARP): low alpha at +-deg, 0-deg change against the
+    reference, and band_metrics near the depth edges (edges dilated by 2 x band width, frame strip
+    excluded) and in the frame-border strip (widest outpaint margin + 8 px, at most 120). render(g, yaw) -> (rgb_u8, alpha)."""
+    from .geometry import dilate
+
+    edge_region = dilate(edges, 2 * max(int(width_px), 1)) if edges is not None and edges.any() else np.zeros((height, width), bool)
+    b = min(max([int(v) for v in margins.values()] + [0]) + 8, 120)
+    border = np.zeros((height, width), bool)
+    border[:, :b] = True
+    border[:, -b:] = True
+    border[:b, :] = True
+    border[-b:, :] = True
+    ref0, res = None, {}
+    for name, g in methods.items():
+        rgb0, _ = render(g, 0.0)
+        ref0 = rgb0 if ref0 is None else ref0
+        zv = zero_view_diff(ref0, rgb0)
+        row = dict(low_alpha={}, zero_view=dict(changed_px=zv["changed_px"], max_abs=zv["max_abs"]), edge={}, border={})
+        for yaw in (-deg, deg):
+            k = f"{yaw:+.0f}"
+            rgb, a = render(g, yaw)
+            row["low_alpha"][k] = int((np.asarray(a) < 0.5).sum())
+            row["edge"][k] = band_metrics(rgb, a, edge_region & ~border)
+            row["border"][k] = band_metrics(rgb, a, border)
+        res[name] = row
+    return res

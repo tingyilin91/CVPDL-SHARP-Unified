@@ -54,6 +54,21 @@ def build_summary(out: Path, pytest_rc: int, run_rc: int | None, pytest_log: Pat
                      f"d_to_bg={cc.get('d_to_bg')}, d_to_fg={cc.get('d_to_fg')} (small d_to_bg, large d_to_fg = no ghost)")
         lines.append(f"seam colour ref: ref_px={seam.get('ref_px')}, colour_ref_px={seam.get('colour_ref_px')}, "
                      f"n_unreached={seam.get('n_unreached')} (unreached band pixels are dropped)")
+    stk = rep.get("streaks")
+    if stk:
+        lines.append(f"streaks: edge_candidates={stk.get('n_edge_candidates')}, edge_removed={stk.get('n_edge_removed')}, "
+                     f"blocked_0deg={stk.get('n_edge_blocked_0deg')}, offframe_removed={stk.get('n_offframe_removed')}")
+    for name, v in (cov.get("variants") or {}).items():
+        la_ = v.get("low_alpha", {})
+        zv_ = v.get("zero_view") or {}
+        e, b = v.get("edge", {}), v.get("border", {})
+
+        def _f(d, k):
+            return "/".join(str(d.get(y, {}).get(k)) for y in ("-12", "+12"))
+
+        lines.append(f"variant {name}: low_alpha -12/+12={la_.get('-12')}/{la_.get('+12')}, "
+                     f"0deg changed/max={zv_.get('changed_px')}/{zv_.get('max_abs')}, "
+                     f"edge hf={_f(e, 'hf')} holes={_f(e, 'low_alpha')}, border hf={_f(b, 'hf')} holes={_f(b, 'low_alpha')}")
     la = rep.get("layer_A")
     if la:
         lines.append(f"layer_A: n_lifted={la.get('n_lifted')}, border_soft_px={la.get('border_soft_px')}, "

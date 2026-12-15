@@ -106,8 +106,13 @@ def run_layered_completion(
     object_mask_np: np.ndarray | None = None,
     pivot_override: torch.Tensor | None = None,
     reparse: bool = False,
+    variants_out: dict | None = None,
 ):
-    """Returns (g_final, tags (torch long), pivot (torch), report)."""
+    """Returns (g_final, tags (torch long), pivot (torch), report).
+
+    With cfg.compare_variants and a dict as variants_out, also fills it with the comparison variants
+    (name -> Gaussians3D): no_seam, A_only, A_B. g_final is A_B (streaks removed when cfg.streak_remove).
+    """
     from run_multiview_pipeline import _estimate_scene_pivot
     from cvpdl_utils import deduplicate_points
 
@@ -218,8 +223,23 @@ def run_layered_completion(
         g_final = concat_gaussians(g_in, m, s_, q, c, o)
     else:
         g_final = _from_arrays(g_in, res.scene, meta.color_space, device)
+    tags_out = res.tags
+    removes = res.keep is not None and not res.keep.all()
+    wants_variants = cfg.compare_variants and variants_out is not None and res.groups is not None
+    if removes or wants_variants:
+        from cvpdl_utils import subset_gs
+
+        from .core import variant_keep
+
+        g_all = g_final
+        if wants_variants:
+            for name, k in variant_keep(res.groups, res.keep).items():
+                variants_out[name] = subset_gs(g_all, torch.from_numpy(k).to(device))
+        if removes:  # A+B: SHARP's streak Gaussians removed
+            g_final = subset_gs(g_all, torch.from_numpy(res.keep).to(device))
+            tags_out = res.tags[res.keep]
     report = dict(res.report, layout=json.loads(layout_to_json(layout)), seconds_total=round(time.time() - t0, 2))
     report["vram"] = dict(peak_gb=memlog.as_dict(), flux=flux.choice, gpu_events=slot.events)
-    report["tag_counts"] = {int(k): int(v) for k, v in zip(*np.unique(res.tags, return_counts=True))}
+    report["tag_counts"] = {int(k): int(v) for k, v in zip(*np.unique(tags_out, return_counts=True))}
     (output_dir / "layered_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False, default=float), encoding="utf-8")
-    return g_final, torch.from_numpy(res.tags).to(device), pivot, report
+    return g_final, torch.from_numpy(tags_out).to(device), pivot, report
