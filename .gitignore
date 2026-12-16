@@ -30,6 +30,7 @@ datasets/
 *.mp4
 *.webm
 *.gif
+*.patch
 
 # IDE 與 OS
 .vscode/
