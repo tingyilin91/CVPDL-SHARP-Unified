@@ -50,10 +50,13 @@ python -m pytest tests -q   # CPU 單元測試
 
 單張照片 → 繞主體 ±12° 環繞重新渲染；每張圖三欄依序為 SHARP／原 SHARP_DEMO 結果／我們的 min 模式。
 
+![7C208750](docs/demo/7C208750_pm12.jpg)
 ![7C203873](docs/demo/7C203873_pm12.jpg)
+![7C204163](docs/demo/7C204163_pm12.jpg)
 ![7C201400](docs/demo/7C201400_pm12.jpg)
 ![7C204265](docs/demo/7C204265_pm12.jpg)
 ![7C200563](docs/demo/7C200563_pm12.jpg)
+![w2_kidwall](docs/demo/w2_kidwall_pm12.jpg)
 ![w2_horses](docs/demo/w2_horses_pm12.jpg)
 ![web_statue](docs/demo/web_statue_pm12.jpg)
 
@@ -66,7 +69,7 @@ WildRGB-D（10 個場景，全解析度），我們減 SHARP：
 | 新露出區域 PSNR ↑ | — | 7.8→12.2 | 5.8→11.4 |
 | LPIPS vs SHARP+2D inpaint ↓ | -0.003 | -0.010 | -0.024 |
 
-前 4 張照片與 SHARP_DEMO 一欄取自 SHARP_DEMO 頁面，版權屬其作者。
+前 6 張照片與 SHARP_DEMO 一欄取自 SHARP_DEMO 頁面，版權屬其作者。
 
 ## 快速開始
 

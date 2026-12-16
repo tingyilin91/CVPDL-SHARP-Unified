@@ -21,6 +21,12 @@ parse's central "object" masks, or, without one, the nearer depth layer at the f
 demo_page_utils.subject_pivot). --pivot pipeline keeps the old path. --rerender redraws every finished photo
 from the cached .ply (no SHARP / FLUX rerun). The minimal mode's outpainting was planned on the pipeline's
 path, so frame edges the new path reveals can stay empty; the hole shares in the summary show it.
+
+2026-12-17: photos where that rule picks the wrong thing (no central object and the frame centre is not the
+subject) get a pivot picked on the image: demo_page_utils.PIVOT_AT, or --pivot-at slug=u,v (fractions of the
+width / height; repeatable). The pivot is the surface seen at that point, at the SHARP depth there, so it stays
+on that pixel at every yaw. The summary also gives the subject's drift: how far it slides across the frame at
++-12 deg from where it is at 0 deg. --only limits which photos are redrawn; the page keeps every finished photo.
 """
 
 from __future__ import annotations
@@ -46,8 +52,9 @@ from sharp.utils.gaussians import load_ply, save_ply
 
 from cvpdl_utils import squeeze_gs
 from demo_page_utils import (
-    DEMO_PHOTOS, DEMO_YAWS, build_html, extract_demo_images, list_photos, load_parse_items, make_sprite, pick_subject_mask, pingpong,
-    project_offset, side_by_side, split_sprite, subject_pivot, tile_size,
+    DEMO_PHOTOS, DEMO_YAWS, build_html, extract_demo_images, list_photos, load_parse_items, make_sprite, orbit_drift, parse_pivot_at,
+    pick_subject_mask, pingpong, pivot_at_pixel, pivot_pick_for, project_offset, select_photos, side_by_side, split_sprite,
+    subject_pivot, tile_size,
 )
 from demo_steps.camera_path import video_w2c
 from demo_steps.cli import apply_preset, build_configs, demo_options, pop_demo_kwargs
@@ -91,11 +98,19 @@ def _jpg(path: Path, img: np.ndarray, q: int = 88) -> None:
 @click.option("--rerender", is_flag=True, help="redraw finished photos from the cached .ply (new pivot); never reruns SHARP or FLUX")
 @click.option("--pivot", type=click.Choice(["subject", "pipeline"]), default="subject", show_default=True,
               help="orbit about the main subject, or about the pipeline's pivot (the old page)")
+@click.option("--pivot-at", "pivot_at", multiple=True, metavar="SLUG=U,V",
+              help="orbit about the surface at image point (u, v) of that photo (fractions of width / height); "
+                   "repeatable; adds to / replaces demo_page_utils.PIVOT_AT; only with --pivot subject")
 @click.option("--demo-yaw-range", type=float, default=12.0, show_default=True)
 @demo_options
 @click.pass_context
-def main(ctx, sharp_ckpt, output_dir, demo_html, photos, only, no_demo_photos, page_only, rerender, pivot, demo_yaw_range, **demo_kw):
+def main(ctx, sharp_ckpt, output_dir, demo_html, photos, only, no_demo_photos, page_only, rerender, pivot, pivot_at, demo_yaw_range,
+         **demo_kw):
     logging_utils.configure(logging.INFO)
+    try:
+        picks = parse_pivot_at(pivot_at)
+    except ValueError as e:
+        raise click.BadParameter(str(e), param_hint="--pivot-at") from None
     out = output_dir
     inputs = out / "inputs"
     inputs.mkdir(parents=True, exist_ok=True)
@@ -113,17 +128,15 @@ def main(ctx, sharp_ckpt, output_dir, demo_html, photos, only, no_demo_photos, p
         for p in Path(photos).iterdir():
             if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png"):
                 shutil.copy2(p, inputs / p.name)
-    plist = list_photos(inputs)
-    want = [s.strip() for s in only.split(",") if s.strip()]
-    if want:
-        plist = [p for p in plist if p["slug"] in want]
+    all_photos = list_photos(inputs)
+    plist = select_photos(all_photos, only)  # --only limits the work; the page keeps every finished photo
     if not plist:
         raise SystemExit("no photos (check --demo-html, --photos and --only)")
 
     summary_path = out / "summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
     if page_only:
-        _write_page(out, plist, summary)
+        _write_page(out, all_photos, summary)
         return
     if not torch.cuda.is_available():
         raise SystemExit("needs a CUDA GPU")
@@ -148,7 +161,8 @@ def main(ctx, sharp_ckpt, output_dir, demo_html, photos, only, no_demo_photos, p
             continue
         t0 = time.time()
         try:
-            rec = _process(p, out, device, sharp_net, sharp_predictor, layered_cfg, model_cfg, demo_kw, pivot_mode=pivot)
+            rec = _process(p, out, device, sharp_net, sharp_predictor, layered_cfg, model_cfg, demo_kw, pivot_mode=pivot,
+                           pivot_pick=pivot_pick_for(slug, picks))
             rec.update(done=True, seconds=round(time.time() - t0, 1))
         except Exception as e:  # noqa: BLE001 - one bad photo must not stop the others
             LOGGER.error("photo %s failed:\n%s", slug, traceback.format_exc())
@@ -158,10 +172,11 @@ def main(ctx, sharp_ckpt, output_dir, demo_html, photos, only, no_demo_photos, p
         print(f"[{i}/{len(plist)}] " + _line(slug, rec))
         gc.collect()
         torch.cuda.empty_cache()
-    _write_page(out, plist, summary)
+    _write_page(out, all_photos, summary)
 
 
-def _process(p: dict, out: Path, device, sharp_net, sharp_predictor, layered_cfg, model_cfg, demo_kw, pivot_mode: str = "subject") -> dict:
+def _process(p: dict, out: Path, device, sharp_net, sharp_predictor, layered_cfg, model_cfg, demo_kw, pivot_mode: str = "subject",
+             pivot_pick: tuple[float, float] | None = None) -> dict:
     slug = p["slug"]
     cache = out / "cache" / slug
     cache.mkdir(parents=True, exist_ok=True)
@@ -207,15 +222,25 @@ def _process(p: dict, out: Path, device, sharp_net, sharp_predictor, layered_cfg
     means, _, _, _, opac = (t.detach().float().cpu().numpy() for t in squeeze_gs(g0))
     mask, why = pick_subject_mask(load_parse_items(cache / "final" / "stage2_layered"), (h, w))
     piv_new, src, sel = subject_pivot(means, opac, f0, w, h, mask=mask)
+    src = src if src != "centre" else f"centre ({why})"
+    if pivot_pick is not None:
+        got = pivot_at_pixel(means, opac, f0, w, h, *pivot_pick)
+        if got is not None:
+            piv_new, sel = got
+            src = f"pick ({pivot_pick[0]:.2f},{pivot_pick[1]:.2f})"
+        else:
+            src += f"; pick ({pivot_pick[0]:.2f},{pivot_pick[1]:.2f}) found too few points"
     centroid = means[sel].mean(0) if sel.any() else piv_new
 
     def off(pv):  # how far the subject's centre moves from the frame centre at -12 / +12 deg (fraction of the width)
         return round(max(abs(project_offset(centroid, video_w2c(pv, grav, y), f0, w, h)[0]) for y in (-12.0, 12.0)), 3)
 
     piv = piv_new if pivot_mode == "subject" else piv_old
-    pivot_rec = dict(mode=pivot_mode, source=src if src != "centre" else f"centre ({why})", xyz=np.round(piv, 3).tolist(),
+    pivot_rec = dict(mode=pivot_mode, source=src, xyz=np.round(piv, 3).tolist(),
                      pipeline_z=round(float(piv_old[2]), 3), subject_z=round(float(piv_new[2]), 3),
-                     subject_offset_pm12=dict(subject=off(piv_new), pipeline=off(piv_old)))
+                     subject_offset_pm12=dict(subject=off(piv_new), pipeline=off(piv_old)),
+                     subject_drift_pm12=dict(subject=round(orbit_drift(centroid, piv_new, grav, f0, w, h), 3),
+                                             pipeline=round(orbit_drift(centroid, piv_old, grav, f0, w, h), 3)))
     k = np.array([[f0, 0, w / 2.0], [0, f0, h / 2.0], [0, 0, 1]], np.float64)
     rend = gsplat.GSplatRenderer(color_space=meta.color_space)
     frames, holes = {}, {}
@@ -270,6 +295,9 @@ def _line(slug: str, rec: dict) -> str:
         o = pv["subject_offset_pm12"]
         line += (f"; pivot {pv['mode']} from {pv['source']}, depth {pv['subject_z']:.2f} (pipeline {pv['pipeline_z']:.2f}), "
                  f"subject off centre at +-12 deg {o['subject']:.2f} W (pipeline pivot {o['pipeline']:.2f} W)")
+        d = pv.get("subject_drift_pm12")
+        if d:
+            line += f", drift from its 0 deg spot {d['subject']:.2f} W (pipeline pivot {d['pipeline']:.2f} W)"
     return line
 
 

@@ -15,6 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
+from demo_steps.camera_path import video_w2c
+
 DEMO_YAWS = list(range(-12, 13))  # 25 frames, 1 deg apart, as in SHARP_DEMO.html
 TILE_W = 330  # SHARP_DEMO sprites are 5 x 330 px wide
 
@@ -160,6 +162,76 @@ def subject_pivot(means: np.ndarray, opacities: np.ndarray, f: float, w: int, h:
     zc = _weighted_quantile(lz[core], np.exp(-0.5 * r2[core]), q)
     sel = inb & (r2 <= 4.0) & (np.abs(lz - zc) < band)
     return _centre_of(pts[sel]), "centre", sel
+
+
+# Orbit pivot picked on the image for photos the automatic rule gets wrong (2026-12-17): the scene parse finds
+# no central object and the frame centre is not the subject. (u, v) in [0, 1] of the photo's width / height.
+PIVOT_AT = {
+    "7C204163": (0.50, 0.72),  # tower gate filling the frame: the doors between the middle pillars
+    "w2_kidwall": (0.50, 0.82),  # kid on the graffiti wall: the middle of the wall's face, the kid stands on it
+    "7C208750": (0.48, 0.55),  # row of torii: the nearest pillar in the middle of the frame
+}
+
+
+def parse_pivot_at(values) -> dict:
+    """["slug=u,v", ...] -> {slug: (u, v)}; ValueError on a malformed entry or u, v outside [0, 1]."""
+    out = {}
+    for item in values or []:
+        slug, sep, rest = str(item).partition("=")
+        slug = slug.strip()
+        parts = [x.strip() for x in rest.split(",")]
+        if not sep or not slug or len(parts) != 2:
+            raise ValueError(f"--pivot-at {item!r}: expected slug=u,v")
+        try:
+            u, v = float(parts[0]), float(parts[1])
+        except ValueError:
+            raise ValueError(f"--pivot-at {item!r}: u and v must be numbers") from None
+        if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+            raise ValueError(f"--pivot-at {item!r}: u and v are fractions of the width / height, 0 to 1")
+        out[slug] = (u, v)
+    return out
+
+
+def pivot_pick_for(slug: str, overrides: dict) -> tuple[float, float] | None:
+    """The picked (u, v) for a photo: the command line first, then PIVOT_AT, else None (automatic rule)."""
+    return overrides.get(slug, PIVOT_AT.get(slug))
+
+
+def pivot_at_pixel(means: np.ndarray, opacities: np.ndarray, f: float, w: int, h: int, u: float, v: float,
+                   radius: float = 0.05, q: float = 0.15, band: float = 0.2) -> tuple[np.ndarray, np.ndarray] | None:
+    """Orbit pivot on the surface seen at image point (u, v): (pivot xyz, selected points), None if too few points.
+
+    Depth: in a window of `radius` frame widths around the point, the distance-weighted `q` quantile of log depth,
+    so the nearer layer wins where the window straddles an object's rim. The pivot is the point on the pixel's ray
+    at that depth, so it stays on that pixel at every yaw. Selected: points within twice the window and +-`band`
+    in log depth (the picked surface, for the drift check)."""
+    pts = np.asarray(means, np.float64)
+    valid = (pts[:, 2] > 0.1) & (np.asarray(opacities) > 0.15)
+    pu, pv = _project(pts, f, w, h)
+    x0, y0 = u * (w - 1), v * (h - 1)
+    r2 = ((pu - x0) ** 2 + (pv - y0) ** 2) / (radius * w) ** 2
+    core = valid & (r2 <= 1.0)
+    if core.sum() < 30:
+        return None
+    lz = np.log(np.maximum(pts[:, 2], 1e-4))
+    zc = _weighted_quantile(lz[core], np.exp(-0.5 * r2[core]), q)
+    z = float(np.exp(zc))
+    piv = np.array([(x0 - (w - 1) / 2.0) * z / f, (y0 - (h - 1) / 2.0) * z / f, z])
+    sel = valid & (r2 <= 4.0) & (np.abs(lz - zc) < band)
+    return piv, sel
+
+
+def orbit_drift(p: np.ndarray, pivot: np.ndarray, gravity, f: float, w: int, h: int, yaws=(-12.0, 12.0)) -> float:
+    """How far a 3D point slides across the frame (frame widths) at the given yaws from where it is at 0 deg.
+    0 for the pivot itself; an orbit about the subject keeps the subject's drift small wherever it sits."""
+    u0 = project_offset(p, video_w2c(pivot, gravity, 0.0), f, w, h)[0]
+    return max(abs(project_offset(p, video_w2c(pivot, gravity, float(y)), f, w, h)[0] - u0) for y in yaws)
+
+
+def select_photos(plist: list[dict], only: str) -> list[dict]:
+    """The photos named in --only (comma-separated slugs), in page order; all of them when empty."""
+    want = {s.strip() for s in (only or "").split(",") if s.strip()}
+    return [p for p in plist if p["slug"] in want] if want else list(plist)
 
 
 _IMG_RE = re.compile(r'"(?:[\w-]+/)?([\w-]+\.jpg)"\s*:\s*"data:image/jpeg;base64,([A-Za-z0-9+/=]+)"')

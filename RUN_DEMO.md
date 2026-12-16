@@ -197,6 +197,17 @@ scripts\run_pivot_baseline.cmd
 - 重算分數多一列 **SHARP+inpaint**：SHARP 的渲染把破洞用 OpenCV 補（預設 Telea，`--inpaint-baseline ns` 換 Navier-Stokes，`none` 關掉），三張表都有，另多一行 final−(SHARP+inpaint) 配對差。cov 欄仍是 SHARP 自己的覆蓋率。
 - demo 頁改成繞主體轉（`--pivot subject`，預設）：主體取場景解析中靠近畫面中央的 object 遮罩，沒有的話取畫面中央較近的那層深度。原本的樞紐點在場景解析沒有物體時是整個場景的中位深度，常落在遠方背景，±12° 時主體會移出畫面；`--pivot pipeline` 可回到舊的路徑。`--rerender` 用快取的 `.ply` 重畫所有已完成的照片。`demo_summary.txt` 每張多印樞紐點來源、深度，以及主體在 ±12° 偏離畫面中心多少（新、舊樞紐點各一個）。最小模式的外擴是照舊路徑規劃的，新路徑露出的畫面邊緣可能沒有補到，破洞比例會反映出來。
 
+### 6e. 手動指定 demo 照片的旋轉中心（2026-12-17，筆電一鍵）
+
+有些照片場景解析找不到置中的物體、畫面中心也不是主體（整面樓門、牆上的小孩、一排鳥居），自動規則會轉錯地方。
+這幾張改用在圖上指定的點：`demo_page_utils.PIVOT_AT`，或 `--pivot-at slug=u,v`（u、v 是寬、高的比例，可重複）。
+旋轉中心取那一點看到的表面（SHARP 在那裡的深度），所以每個角度那一點都留在原位。摘要多一欄「drift」：主體在 ±12° 時離 0° 位置滑了多少個畫面寬。
+`--only` 只限制重畫哪幾張，index.html 仍保留所有已完成的照片。
+
+```
+scripts\run_pivot_at.cmd
+```
+
 ## 7. 還沒驗證的地方（雲端沒有 GPU）
 - CPU 測試涵蓋第 2–8 步的幾何與流程、顯存工具（量化選擇、模型輪替、峰值紀錄、prompt 快取）與 preset；
   接 SHARP、gsplat 與真模型的程式只確認過能編譯。
