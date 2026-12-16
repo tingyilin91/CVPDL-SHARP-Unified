@@ -1,0 +1,635 @@
+From f7a2b4352a18a37863f266d6bb84cd3fa21a374c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 21:08:22 +0000
+Subject: [PATCH] WildRGB-D small-angle eval: SHARP vs final minimal mode at
+ 5/12/30 deg, per-scene cache and resume, compact table
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RUN_DEMO.md               |  10 +++
+ eval_wild_min.py          | 172 ++++++++++++++++++++++++++++++++++++++
+ eval_wild_utils.py        | 171 +++++++++++++++++++++++++++++++++++++
+ scripts/run_eval_wild.cmd |  82 ++++++++++++++++++
+ tests/test_eval_wild.py   | 143 +++++++++++++++++++++++++++++++
+ 5 files changed, 578 insertions(+)
+ create mode 100644 eval_wild_min.py
+ create mode 100644 eval_wild_utils.py
+ create mode 100644 scripts/run_eval_wild.cmd
+ create mode 100644 tests/test_eval_wild.py
+
+diff --git a/RUN_DEMO.md b/RUN_DEMO.md
+index ae4e853..57c8c81 100644
+--- a/RUN_DEMO.md
++++ b/RUN_DEMO.md
+@@ -169,6 +169,16 @@ python eval_wildrgbd_unified.py --scenes 10 --methods sharp,demo --preset demo-8
+ - 小於 15° 的目標角度容許誤差是 30%（最少 1°），且不會選到輸入影格本身。
+ - `results.json` 已有的場景會被跳過，加新方法時請換新的輸出資料夾。
+ 
++### 6b. 小角度評測：SHARP vs 最小模式 final（筆電一鍵）
++```bat
++scripts\run_eval_wild.cmd
++```
++- 場景 `scene_016`–`scene_025`、目標角度 5/12/30°（檔頭 `SCENES`、`ANGLES` 可改）；每個目標角度選最接近的 GT 影格，表上印實際角度。
++- 資料：`DATA=data\wildrgbd`（同 `eval_wildrgbd_unified.py` 的預設）；缺的影格用 range request 從 Hugging Face 抓，不下載整包。
++- 指標：全畫面 LPIPS、DISTS（主）、PSNR（次）與 coverage；`results.json` 另存物件遮罩範圍的分數。repo 沒有「GT 有效區域」遮罩，所以沒有那一欄。
++- 一次跑一個場景；每個場景的 SHARP 與 final `.ply` 都存起來，`results.json` 每跑完一個場景就存。當掉後再跑同一個指令會跳過完成的場景；某場景出錯會記在 `errors.json`、繼續下一個，下次重跑。
++- 輸出（`outputs\eval_wild_min`）：`eval_summary.txt`（每場景×角度×方法一行，再來每個角度的平均±標準差與 final−SHARP 配對差），`<scene>_pm12.jpg`（SHARP/final 在 ±12°），`<scene>_gt_compare.jpg`（GT/SHARP/final）。
++
+ ## 7. 還沒驗證的地方（雲端沒有 GPU）
+ - CPU 測試涵蓋第 2–8 步的幾何與流程、顯存工具（量化選擇、模型輪替、峰值紀錄、prompt 快取）與 preset；
+   接 SHARP、gsplat 與真模型的程式只確認過能編譯。
+diff --git a/eval_wild_min.py b/eval_wild_min.py
+new file mode 100644
+index 0000000..4444148
+--- /dev/null
++++ b/eval_wild_min.py
+@@ -0,0 +1,172 @@
++"""WildRGB-D small-angle eval: SHARP vs the final minimal mode (--preset demo-8gb-min) at ~5/12/30 deg.
++
++Reuses eval_wildrgbd_cvpdl's scene loading (nearest GT frame to each target angle, actual angle
++reported), GT metric-scale alignment, gsplat rendering and LPIPS/DISTS/PSNR scoring (full frame,
++plus the object-mask scope in results.json). Scenes run one at a time; each scene's SHARP and final
++.ply are cached, results.json is saved after every scene, so a crash resumes where it stopped.
++
++Outputs in -o: results.json, errors.json, eval_summary.txt (also printed), <scene>_pm12.jpg
++(SHARP / final at -12 and +12 deg), <scene>_gt_compare.jpg (GT / SHARP / final per target).
++"""
++
++from __future__ import annotations
++
++import gc
++import json
++import logging
++import time
++from pathlib import Path
++
++import click
++import imageio.v2 as iio
++import numpy as np
++import torch
++
++from sharp.cli.predict import predict_image
++from sharp.utils import gsplat
++from sharp.utils import logging as logging_utils
++from sharp.utils.gaussians import apply_transform, load_ply, save_ply
++
++from cvpdl_utils import squeeze_gs
++from demo_steps.camera_path import video_w2c
++from demo_steps.cli import apply_preset, build_configs, demo_options, pop_demo_kwargs
++from eval_wild_utils import compose_still, evaluate_targets, parse_scenes, run_scenes, summary_table
++from eval_wildrgbd_cvpdl import PARTS, load_wildrgbd_scene, object_front_mask, render_target_view, score_full_frame, score_object_mask
++from remote_zip import RemoteSplitZip
++from run_multiview_pipeline import _estimate_scene_pivot, _load_sharp_predictor
++from run_unified_pipeline import run_unified_pipeline
++
++LOGGER = logging.getLogger(__name__)
++METHODS = ["sharp", "demo"]
++LABELS = {"sharp": "SHARP", "demo": "final"}
++
++
++@click.command()
++@click.option("--sharp-ckpt", type=click.Path(exists=True, path_type=Path), default=None)
++@click.option("-o", "--output-dir", type=click.Path(file_okay=False, path_type=Path), required=True)
++@click.option("--data-dir", type=click.Path(file_okay=False, path_type=Path), default=Path("data/wildrgbd"), show_default=True,
++              help="WildRGB-D cache (frames are fetched from Hugging Face by range request when missing)")
++@click.option("--scene-list", type=str, default="16-25", show_default=True, help="e.g. 16-25 or scene_019,scene_025")
++@click.option("--target-angles", type=str, default="5,12,30", show_default=True)
++@click.option("--still-yaw", type=float, default=12.0, show_default=True)
++@click.option("--summary-only", is_flag=True, help="only rebuild eval_summary.txt from results.json")
++@click.option("--demo-yaw-range", type=float, default=12.0, show_default=True)
++@demo_options
++@click.pass_context
++def main(ctx, sharp_ckpt, output_dir, data_dir, scene_list, target_angles, still_yaw, summary_only, demo_yaw_range, **demo_kw):
++    logging_utils.configure(logging.INFO)
++    output_dir.mkdir(parents=True, exist_ok=True)
++    angles = [float(a) for a in target_angles.split(",") if a.strip()]
++    scenes = parse_scenes(scene_list)
++    results_path = output_dir / "results.json"
++    if summary_only:
++        _write_summary(json.loads(results_path.read_text(encoding="utf-8")), angles, output_dir)
++        return
++    if not torch.cuda.is_available():
++        raise SystemExit("needs a CUDA GPU")
++    device = torch.device("cuda")
++    pre = apply_preset(ctx, dict(demo_kw, demo_yaw_range=demo_yaw_range))
++    pre.pop("demo_yaw_range", None)
++    pre.pop("enable_fg", None)
++    pre.pop("bg_mode", None)
++    demo_kw = pop_demo_kwargs(pre)
++    layered_cfg, model_cfg = build_configs(demo_kw)
++
++    z = RemoteSplitZip(PARTS, data_dir)
++    sharp_net, sharp_predictor = _load_sharp_predictor(sharp_ckpt, device, use_fp16=True)
++
++    def process(scene: str) -> dict:
++        t0 = time.time()
++        sd = load_wildrgbd_scene(z, scene, data_dir / "cup", target_angles=angles)
++        if not sd["targets"]:
++            return dict(targets=[], seconds=round(time.time() - t0, 1), note="no target frames")
++        safe = scene.replace("/", "_")
++        out = output_dir / safe
++        out.mkdir(parents=True, exist_ok=True)
++        k = sd["k"]
++        h, w = sd["depth0"].shape
++        f0 = float(k[0, 0])
++
++        base_ply = out / f"{safe}_sharp.ply"
++        if base_ply.exists():
++            g0_cpu, meta = load_ply(base_ply)
++            g0 = g0_cpu.to(device)
++        else:
++            sharp_net.to(device)
++            g0 = predict_image(sharp_predictor, sd["rgb0"], f0, device)
++            save_ply(g0.to("cpu"), f0, (h, w), base_ply)
++            _, meta = load_ply(base_ply)
++
++        final_ply, info_json = out / f"{safe}_final.ply", out / f"{safe}_final.json"
++        if final_ply.exists() and info_json.exists():
++            g_cpu, _ = load_ply(final_ply)
++            g_fin = g_cpu.to(device)
++            info = json.loads(info_json.read_text(encoding="utf-8"))
++        else:
++            res = run_unified_pipeline(
++                g0=g0, meta=meta, rgb0=sd["rgb0"], output_dir=out / "final", sharp_net=sharp_net, sharp_predictor=sharp_predictor,
++                stem=safe, enable_fg=False, enable_bg=True, render_orbit_compare=False, bg_mode="layered",
++                layered_cfg=layered_cfg, model_cfg=model_cfg, reparse=demo_kw.get("reparse", False),
++            )
++            g_fin = res.g_final
++            lrep = out / "final" / "stage2_layered" / "layered_report.json"
++            grav = json.loads(lrep.read_text(encoding="utf-8")).get("gravity") if lrep.exists() else None
++            info = dict(pivot=res.pivot.detach().cpu().numpy().tolist(), gravity=grav)
++            save_ply(g_fin.to("cpu"), f0, (h, w), final_ply)
++            info_json.write_text(json.dumps(info), encoding="utf-8")
++            del res
++
++        # same GT metric scale for both methods (as eval_wildrgbd_unified)
++        front0 = object_front_mask(g0, sd["mask0"], f0)
++        z_sharp = float(squeeze_gs(g0)[0][front0, 2].median().item())
++        gt_d = sd["depth0"][sd["mask0"] & (sd["depth0"] > 0)]
++        scale = float(np.median(gt_d)) / max(z_sharp, 1e-4)
++        s_mat = torch.cat([torch.eye(3, device=device) * scale, torch.zeros(3, 1, device=device)], dim=1)
++        raw = {"sharp": g0, "demo": g_fin}
++        scaled = {m: apply_transform(raw[m], s_mat) for m in METHODS}
++        rend = gsplat.GSplatRenderer(color_space=meta.color_space)
++        renders: dict = {}
++
++        def render(m, t):
++            w2c = torch.from_numpy(t["rel"]).float().to(device)
++            rgb, cov = render_target_view(scaled[m], w2c, k, w, h, "gsplat", meta.color_space, rend)
++            renders[(m, t["fid"])] = rgb
++            return rgb, cov
++
++        recs = evaluate_targets(sd["targets"], METHODS, render, {"full_frame": score_full_frame, "object": score_object_mask})
++        cols = [np.concatenate([t["rgb"]] + [renders[(m, t["fid"])] for m in METHODS], axis=0) for t in sd["targets"]]
++        iio.imwrite(output_dir / f"{safe}_gt_compare.jpg", np.concatenate(cols, axis=1), quality=90)
++
++        # +-12 deg still on the same orbit the pipeline planned (raw scale, pivot from the pipeline)
++        piv = np.asarray(info["pivot"], np.float64) if info.get("pivot") is not None else \
++            _estimate_scene_pivot(g0, f0, w, h, object_mask_np=sd["mask0"]).detach().cpu().numpy()
++        grav = np.asarray(info.get("gravity") or [0.0, 1.0, 0.0], np.float64)
++        yaws = [-still_yaw, still_yaw]
++        imgs = {}
++        for m in METHODS:
++            for y in yaws:
++                w2c = torch.as_tensor(video_w2c(piv, grav, y), dtype=torch.float32, device=device)
++                imgs[(LABELS[m], y)], _ = render_target_view(raw[m], w2c, k, w, h, "gsplat", meta.color_space, rend)
++        iio.imwrite(output_dir / f"{safe}_pm{still_yaw:g}.jpg", compose_still(imgs, [LABELS[m] for m in METHODS], yaws), quality=92)
++
++        del g0, g_fin, raw, scaled, renders
++        gc.collect()
++        torch.cuda.empty_cache()
++        return dict(scale=scale, targets=recs, seconds=round(time.time() - t0, 1))
++
++    results = run_scenes(scenes, results_path, process, log=LOGGER.info)
++    _write_summary(results, angles, output_dir)
++
++
++def _write_summary(results: dict, angles: list[float], output_dir: Path) -> None:
++    text = summary_table(results, METHODS, angles, labels=LABELS)
++    err = output_dir / "errors.json"
++    errors = json.loads(err.read_text(encoding="utf-8")) if err.exists() else {}
++    if errors:
++        text += "\nfailed (rerun the same command to retry): " + "; ".join(f"{s}: {e}" for s, e in errors.items())
++    (output_dir / "eval_summary.txt").write_text(text + "\n", encoding="utf-8")
++    print(text)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/eval_wild_utils.py b/eval_wild_utils.py
+new file mode 100644
+index 0000000..236920f
+--- /dev/null
++++ b/eval_wild_utils.py
+@@ -0,0 +1,171 @@
++"""Numpy-only helpers for eval_wild_min.py (WildRGB-D small-angle eval, SHARP vs final minimal mode).
++
++Kept apart from the GPU script so the scene list, resume, scoring loop, table and still are tested on CPU.
++"""
++
++from __future__ import annotations
++
++import json
++import traceback
++from pathlib import Path
++from typing import Callable
++
++import numpy as np
++
++METRICS = (("lpips", "LPIPS", 3), ("dists", "DISTS", 3), ("psnr", "PSNR", 2), ("coverage", "cov", 2))
++LOWER_BETTER = {"lpips", "dists"}
++
++
++def parse_scenes(spec: str) -> list[str]:
++    """'16-25' -> scene_016..scene_025; names and numbers can be mixed, duplicates dropped."""
++    out: list[str] = []
++    for part in (p.strip() for p in spec.split(",")):
++        if not part:
++            continue
++        if part.startswith("scene_"):
++            names = [part]
++        elif "-" in part:
++            a, b = (int(x) for x in part.split("-", 1))
++            if b < a:
++                raise ValueError(f"empty scene range {part}")
++            names = [f"scene_{i:03d}" for i in range(a, b + 1)]
++        else:
++            names = [f"scene_{int(part):03d}"]
++        out += [n for n in names if n not in out]
++    return out
++
++
++def evaluate_targets(targets: list[dict], methods: list[str], render: Callable, scorers: dict[str, Callable]) -> list[dict]:
++    """render(method, target) -> (rgb_u8, covered); scorers[scope](pred, covered, gt) -> metric dict."""
++    recs = []
++    for t in targets:
++        rec = dict(target_angle=t["target_angle"], angle=round(float(t["angle"]), 2), fid=int(t["fid"]))
++        for scope in scorers:
++            rec[scope] = {}
++        for m in methods:
++            pred, covered = render(m, t)
++            for scope, fn in scorers.items():
++                gt_args = (t["rgb"], t["mask"]) if scope == "object" else (t["rgb"],)
++                rec[scope][m] = fn(pred, covered, *gt_args)
++        recs.append(rec)
++    return recs
++
++
++def _write(path: Path, obj) -> None:
++    tmp = path.with_suffix(path.suffix + ".tmp")
++    tmp.write_text(json.dumps(obj, indent=2), encoding="utf-8")
++    tmp.replace(path)  # a crash mid-write never leaves a broken results.json
++
++
++def run_scenes(scenes: list[str], results_path: Path, process: Callable[[str], dict], log=print) -> dict:
++    """Run process(scene) for every scene not in results.json yet, saving after each one.
++
++    A scene that raises is recorded in errors.json (next to results.json) and retried on the next run;
++    a hard crash (SystemExit, KeyboardInterrupt, a killed process) loses only the scene in progress.
++    """
++    results_path = Path(results_path)
++    results = json.loads(results_path.read_text(encoding="utf-8")) if results_path.exists() else {}
++    err_path = results_path.parent / "errors.json"
++    errors = json.loads(err_path.read_text(encoding="utf-8")) if err_path.exists() else {}
++    for scene in scenes:
++        if scene in results:
++            log(f"skip {scene} (done)")
++            continue
++        try:
++            results[scene] = process(scene)
++        except Exception as e:  # noqa: BLE001 - one bad scene must not stop the other nine
++            errors[scene] = f"{type(e).__name__}: {e}"
++            _write(err_path, errors)
++            log(f"FAILED {scene}: {errors[scene]}\n{traceback.format_exc(limit=3)}")
++            continue
++        errors.pop(scene, None)
++        _write(results_path, results)
++        _write(err_path, errors)
++    return results
++
++
++def _fmt(v, nd):
++    return "-" if v is None else f"{v:.{nd}f}"
++
++
++def summary_table(results: dict, methods: list[str], angles: list[float], labels: dict | None = None, scope: str = "full_frame") -> str:
++    """Per scene x target angle x method (with the actual angle), then mean ± std per angle and the
++    paired difference of the last method against the first."""
++    labels = labels or {}
++    lab = {m: labels.get(m, m) for m in methods}
++    w = max(len(v) for v in lab.values())
++    head = "  ".join(f"{name:>6}" for _, name, _ in METRICS)
++    lines = [f"WildRGB-D cup, {scope.replace('_', ' ')} (LPIPS, DISTS lower is better and primary; PSNR higher is better)",
++             f"{'scene':<10} {'tgt':>3} {'actual':>6}  {'method':<{w}}  {head}"]
++    missing = []
++    per = {a: {m: [] for m in methods} for a in angles}
++    for scene, s in results.items():
++        by = {r["target_angle"]: r for r in s.get("targets", [])}
++        for a in angles:
++            r = next((by[k] for k in by if float(k) == float(a)), None)
++            if r is None:
++                missing.append(f"{scene} {a:g}")
++                continue
++            for m in methods:
++                sc = r.get(scope, {}).get(m)
++                if sc is None:
++                    continue
++                per[a][m].append(sc)
++                vals = "  ".join(f"{_fmt(sc.get(k), nd):>6}" for k, _, nd in METRICS)
++                lines.append(f"{scene:<10} {a:>3g} {r['angle']:>6.1f}  {lab[m]:<{w}}  {vals}")
++    lines.append("")
++    lines.append(f"{'':<10} {'tgt':>3}  {'method':<{w}}  {'n':>4}  " + "  ".join(f"{name + ' mean±std':>15}" for _, name, _ in METRICS))
++    for a in angles:
++        for m in methods:
++            v = per[a][m]
++            if not v:
++                continue
++            cells = []
++            for k, _, nd in METRICS:
++                x = np.array([d.get(k, np.nan) for d in v], float)
++                sd = float(np.std(x, ddof=1)) if len(x) > 1 else 0.0
++                cells.append(f"{np.mean(x):.{nd}f}±{sd:.{nd}f}".rjust(15))
++            lines.append(f"{'mean':<10} {a:>3g}  {lab[m]:<{w}}  n={len(v):<2}  " + "  ".join(cells))
++        if len(methods) >= 2 and per[a][methods[0]] and per[a][methods[-1]]:
++            base, ours = methods[0], methods[-1]
++            pairs = []
++            for s in results.values():
++                for r in s.get("targets", []):
++                    sc = r.get(scope, {})
++                    if float(r["target_angle"]) == float(a) and base in sc and ours in sc:
++                        pairs.append((sc[base], sc[ours]))
++            cells, better = [], 0
++            for k, _, nd in METRICS:
++                d = np.array([o.get(k, np.nan) - b.get(k, np.nan) for b, o in pairs], float)
++                sd = float(np.std(d, ddof=1)) if len(d) > 1 else 0.0
++                cells.append(f"{np.mean(d):+.{nd}f}±{sd:.{nd}f}".rjust(15))
++                if k == "lpips":
++                    better = int((d < 0).sum())
++            lines.append(f"{'diff':<10} {a:>3g}  {lab[ours] + '-' + lab[base]} n={len(pairs)}  " + "  ".join(cells)
++                         + f"  LPIPS better {better}/{len(pairs)}")
++    if missing:
++        lines.append("missing (no GT frame near the target angle): " + ", ".join(missing))
++    secs = [s.get("seconds") for s in results.values() if s.get("seconds")]
++    if secs:
++        lines.append(f"scenes={len(results)}, seconds per scene: mean {np.mean(secs):.0f}, max {np.max(secs):.0f}")
++    return "\n".join(lines)
++
++
++def compose_still(images: dict, rows: list[str], yaws: list[float], labels: bool = True) -> np.ndarray:
++    """Grid: one row per method, one column per yaw. images[(row, yaw)] -> HxWx3 uint8."""
++    grid = []
++    for r in rows:
++        tiles = []
++        for y in yaws:
++            im = np.ascontiguousarray(images[(r, y)]).copy()
++            if labels:
++                try:
++                    import cv2
++
++                    cv2.putText(im, f"{r} {y:+.0f} deg", (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 3, cv2.LINE_AA)
++                    cv2.putText(im, f"{r} {y:+.0f} deg", (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1, cv2.LINE_AA)
++                except ImportError:
++                    pass
++            tiles.append(im)
++        grid.append(np.concatenate(tiles, axis=1))
++    return np.concatenate(grid, axis=0)
+diff --git a/scripts/run_eval_wild.cmd b/scripts/run_eval_wild.cmd
+new file mode 100644
+index 0000000..a562444
+--- /dev/null
++++ b/scripts/run_eval_wild.cmd
+@@ -0,0 +1,82 @@
++@echo off
++rem WildRGB-D small-angle eval on the laptop: SHARP vs the final minimal mode (demo-8gb-min) at ~5/12/30 deg.
++rem Run in an Anaconda Prompt with the env active, from the repo folder:  scripts\run_eval_wild.cmd
++rem Rerun the same command after a crash: finished scenes are skipped, cached .ply files are reused.
++setlocal
++cd /d "%~dp0.."
++rem WildRGB-D cache: frames missing here are fetched from Hugging Face by range request (no 139 GB download)
++set "DATA=data\wildrgbd"
++set "SCENES=16-25"
++set "ANGLES=5,12,30"
++set "OUT=outputs\eval_wild_min"
++if not exist "%OUT%" mkdir "%OUT%"
++
++rem --- VS 2022 x64 compiler for the gsplat build (no parenthesised blocks: paths contain "(x86)") ---
++where cl >nul 2>&1
++if not errorlevel 1 goto have_cl
++call :try_vcvars "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
++if not errorlevel 1 goto have_cl
++call :try_vcvars "%ProgramFiles%\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"
++if not errorlevel 1 goto have_cl
++call :try_vcvars "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
++if not errorlevel 1 goto have_cl
++call :try_vcvars "%ProgramFiles%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
++if not errorlevel 1 goto have_cl
++call :try_vcvars "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
++if not errorlevel 1 goto have_cl
++call :try_vcvars "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"
++if not errorlevel 1 goto have_cl
++call :try_vcvars "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
++if not errorlevel 1 goto have_cl
++call :try_vcvars "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
++if not errorlevel 1 goto have_cl
++goto no_cl
++:have_cl
++cd /d "%~dp0.."
++
++rem --- CUDA 12.6 ---
++set "CUDA_HOME=%ProgramFiles%\NVIDIA GPU Computing Toolkit\CUDA\v12.6"
++if not exist "%CUDA_HOME%\bin\nvcc.exe" goto no_cuda
++set "CUDA_PATH=%CUDA_HOME%"
++set "PATH=%CUDA_HOME%\bin;%PATH%"
++set USE_HUB_KERNELS=NO
++
++python -c "import piq" >nul 2>&1
++if errorlevel 1 goto no_piq
++
++python -m pytest tests -q > "%OUT%\pytest.txt" 2>&1
++set PYTEST_RC=%ERRORLEVEL%
++if "%PYTEST_RC%"=="0" goto pytest_ok
++echo exit: pytest=%PYTEST_RC% (eval not run)
++python -c "import sys; print(''.join(open(sys.argv[1], encoding='utf-8', errors='replace').readlines()[-15:]))" "%OUT%\pytest.txt"
++exit /b 1
++:pytest_ok
++
++python eval_wild_min.py --preset demo-8gb-min --no-compare-variants --data-dir "%DATA%" --scene-list %SCENES% --target-angles "%ANGLES%" -o "%OUT%" >> "%OUT%\run.log" 2>&1
++set RUN_RC=%ERRORLEVEL%
++echo exit: pytest=%PYTEST_RC% run=%RUN_RC%
++python -c "import sys; L=[l.strip() for l in open(sys.argv[1], encoding='utf-8', errors='replace') if 'passed' in l or 'failed' in l]; print('pytest: ' + (L[-1] if L else '?'))" "%OUT%\pytest.txt"
++if exist "%OUT%\results.json" python eval_wild_min.py --summary-only --target-angles "%ANGLES%" -o "%OUT%"
++if "%RUN_RC%"=="0" exit /b 0
++echo --- last 20 lines of run.log ---
++python -c "import sys; print(''.join(open(sys.argv[1], encoding='utf-8', errors='replace').readlines()[-20:]))" "%OUT%\run.log"
++exit /b %RUN_RC%
++
++:no_piq
++echo exit: env=FAILED, python cannot import piq (LPIPS/DISTS); it is in requirements.txt. Nothing was run.
++exit /b 2
++
++:no_cl
++echo exit: env=FAILED, cl.exe not found after any VS 2022 vcvars64.bat (Program Files and Program Files x86). Nothing was run.
++exit /b 2
++
++:no_cuda
++echo exit: env=FAILED, nvcc.exe not found in %CUDA_HOME%. Nothing was run.
++exit /b 2
++
++:try_vcvars
++rem %1 = a vcvars64.bat path; errorlevel 0 when cl.exe is on PATH afterwards
++if not exist "%~1" exit /b 1
++call "%~1" >nul
++where cl >nul 2>&1
++exit /b %errorlevel%
+diff --git a/tests/test_eval_wild.py b/tests/test_eval_wild.py
+new file mode 100644
+index 0000000..522e3e4
+--- /dev/null
++++ b/tests/test_eval_wild.py
+@@ -0,0 +1,143 @@
++"""WildRGB-D small-angle eval (2026-12-15): SHARP vs the final minimal mode at ~5/12/30 deg.
++
++The GPU parts (SHARP, the layered pipeline, gsplat, LPIPS/DISTS) run on the laptop; these tests
++cover the scene list, resume after a crash, per-target scoring with a fake renderer, the table
++and the +-12 deg still.
++"""
++
++import json
++import sys
++from pathlib import Path
++
++import numpy as np
++import pytest
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from eval_wild_utils import compose_still, evaluate_targets, parse_scenes, run_scenes, summary_table  # noqa: E402
++
++
++def test_parse_scenes_ranges_and_names():
++    assert parse_scenes("16-25") == [f"scene_{i:03d}" for i in range(16, 26)]
++    assert parse_scenes("scene_019, 25,30-31") == ["scene_019", "scene_025", "scene_030", "scene_031"]
++    assert parse_scenes("16-17,16") == ["scene_016", "scene_017"]
++    with pytest.raises(ValueError):
++        parse_scenes("25-16")
++
++
++def _fake_targets(scene_i):
++    tg = []
++    for a, off in ((5, 0.4), (12, -0.7), (30, 1.1)):
++        if scene_i == 2 and a == 5:
++            continue  # no frame near 5 deg in this scene
++        tg.append(dict(target_angle=a, angle=a + off, fid=100 + a, rgb=np.full((8, 10, 3), 100, np.uint8)))
++    return tg
++
++
++def _fake_render(method, target):
++    """SHARP gets further off with angle, final a little less; both cover the frame."""
++    err = target["target_angle"] * (2 if method == "sharp" else 1)
++    return np.clip(target["rgb"].astype(int) + err, 0, 255).astype(np.uint8), np.ones(target["rgb"].shape[:2], bool)
++
++
++def _fake_score(pred, covered, gt):
++    d = float(np.abs(pred.astype(float) - gt.astype(float)).mean())
++    return dict(lpips=d / 100.0, dists=d / 200.0, psnr=40.0 - d, ssim=1.0 - d / 100.0, coverage=float(covered.mean()))
++
++
++def test_evaluate_targets_keeps_the_actual_angle_and_scores_every_method():
++    recs = evaluate_targets(_fake_targets(0), ["sharp", "demo"], _fake_render, {"full_frame": _fake_score})
++    assert [r["target_angle"] for r in recs] == [5, 12, 30]
++    assert [r["angle"] for r in recs] == [5.4, 11.3, 31.1]
++    assert recs[1]["full_frame"]["sharp"]["lpips"] == pytest.approx(0.24)
++    assert recs[1]["full_frame"]["demo"]["lpips"] == pytest.approx(0.12)
++    assert set(recs[0]) >= {"target_angle", "angle", "fid", "full_frame"}
++
++
++def test_run_scenes_resumes_after_a_crash(tmp_path):
++    path = tmp_path / "results.json"
++    scenes = ["scene_016", "scene_017", "scene_018", "scene_019"]
++    calls = []
++
++    def process(scene):
++        calls.append(scene)
++        if scene == "scene_018":
++            raise SystemExit("killed")  # a hard crash: nothing after it runs in this process
++        return dict(targets=[], seconds=1.0)
++
++    with pytest.raises(SystemExit):
++        run_scenes(scenes, path, process)
++    assert list(json.loads(path.read_text())) == ["scene_016", "scene_017"]  # saved after every scene
++
++    calls.clear()
++    res = run_scenes(scenes, path, lambda s: (calls.append(s), dict(targets=[], seconds=1.0))[1])
++    assert calls == ["scene_018", "scene_019"]  # finished scenes are not run again
++    assert list(res) == scenes
++
++
++def test_run_scenes_records_a_failed_scene_and_goes_on(tmp_path):
++    path = tmp_path / "results.json"
++
++    def process(scene):
++        if scene == "scene_017":
++            raise RuntimeError("CUDA out of memory")
++        return dict(targets=[], seconds=1.0)
++
++    res = run_scenes(["scene_016", "scene_017", "scene_018"], path, process)
++    assert list(res) == ["scene_016", "scene_018"]
++    err = json.loads((tmp_path / "errors.json").read_text())
++    assert "out of memory" in err["scene_017"]
++    # the next run retries it and clears the error
++    res = run_scenes(["scene_016", "scene_017", "scene_018"], path, lambda s: dict(targets=[], seconds=1.0))
++    assert list(res) == ["scene_016", "scene_018", "scene_017"]
++    assert json.loads((tmp_path / "errors.json").read_text()) == {}
++
++
++def _results():
++    out = {}
++    for i in range(3):
++        recs = evaluate_targets(_fake_targets(i), ["sharp", "demo"], _fake_render, {"full_frame": _fake_score})
++        out[f"scene_{16 + i:03d}"] = dict(targets=recs, seconds=300.0 + i)
++    return out
++
++
++def test_summary_table_rows_and_mean_std():
++    text = summary_table(_results(), ["sharp", "demo"], [5, 12, 30], labels={"sharp": "SHARP", "demo": "final"})
++    lines = text.splitlines()
++    rows = [ln for ln in lines if ln.startswith("scene_")]
++    assert len(rows) == 2 * (3 * 3 - 1)  # scene x angle x method, scene_018 has no 5 deg frame
++    assert any(ln.startswith("scene_016") and " 5 " in ln and "5.4" in ln and "SHARP" in ln for ln in rows)
++    mean_12 = [ln for ln in lines if ln.startswith("mean") and " 12 " in ln and "final" in ln]
++    assert len(mean_12) == 1 and "0.120±0.000" in mean_12[0] and "n=3" in mean_12[0]
++    mean_5 = [ln for ln in lines if ln.startswith("mean") and " 5 " in ln and "SHARP" in ln]
++    assert "n=2" in mean_5[0]
++    delta = [ln for ln in lines if "final-SHARP" in ln and " 30 " in ln]
++    assert len(delta) == 1 and "-0.300" in delta[0] and "better 3/3" in delta[0]
++    assert any("missing" in ln and "scene_018" in ln and "5" in ln for ln in lines)
++    assert any("LPIPS" in ln and "DISTS" in ln and "PSNR" in ln for ln in lines)
++
++
++def test_summary_std_is_the_sample_std():
++    res = _results()
++    res["scene_016"]["targets"][1]["full_frame"]["demo"]["lpips"] = 0.18  # 12 deg: 0.18, 0.12, 0.12
++    text = summary_table(res, ["sharp", "demo"], [5, 12, 30], labels={"sharp": "SHARP", "demo": "final"})
++    line = [ln for ln in text.splitlines() if ln.startswith("mean") and " 12 " in ln and "final" in ln][0]
++    assert f"0.140±{np.std([0.18, 0.12, 0.12], ddof=1):.3f}" in line
++
++
++def test_compose_still_lays_out_methods_by_yaw():
++    imgs = {("SHARP", -12.0): np.zeros((6, 8, 3), np.uint8), ("SHARP", 12.0): np.full((6, 8, 3), 50, np.uint8),
++            ("final", -12.0): np.full((6, 8, 3), 100, np.uint8), ("final", 12.0): np.full((6, 8, 3), 150, np.uint8)}
++    out = compose_still(imgs, ["SHARP", "final"], [-12.0, 12.0], labels=False)
++    assert out.shape == (12, 16, 3)
++    assert out[0, 0, 0] == 0 and out[0, 8, 0] == 50 and out[6, 0, 0] == 100 and out[6, 8, 0] == 150
++
++
++def test_laptop_script_settings():
++    p = Path(__file__).resolve().parents[1] / "scripts" / "run_eval_wild.cmd"
++    raw = p.read_bytes()
++    assert b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b"")  # CRLF only, for cmd.exe
++    text = raw.decode()
++    for line in ('set "DATA=data\\wildrgbd"', 'set "SCENES=16-25"', 'set "ANGLES=5,12,30"'):
++        assert line in text
++    assert "eval_wild_min.py --preset demo-8gb-min" in text and "--summary-only" in text
+-- 
+2.43.0
+

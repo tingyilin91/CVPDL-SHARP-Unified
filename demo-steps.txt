@@ -1,7 +1,8 @@
 From 519c7a6db0182360b63f05089a777c4b3c7ee078 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Tue, 15 Dec 2026 10:43:23 +0000
-Subject: [PATCH] Add SHARP_DEMO layered steps (bg-mode layered) with CPU tests
+Subject: [PATCH 1/2] Add SHARP_DEMO layered steps (bg-mode layered) with CPU
+ tests
 
 - demo_steps/: numpy core for steps 2-8 (scene parse checks, ellipse/RANSAC shape depth,
   far-field layer, gravity-axis +-12 deg path, rubber-sheet cut, reveal prediction,
@@ -2977,6 +2978,1369 @@ index 0000000..955ca28
 +    uv3, _ = project(far_xyz, K, w2c)
 +    assert np.abs(uv3 - uv2).max() < 0.5
 +    assert np.allclose(far_scales[:, 0] / 500.0, scales[:, 0] / xyz[:, 2])
+-- 
+2.43.0
+
+
+From 984eef80bcddaa56f75aa77a5fd448a57f690504 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 15:48:36 +0000
+Subject: [PATCH 2/2] demo-steps: 8 GB GPU preset (demo-8gb) and fixes from the
+ first real run
+
+- FLUX.1 Fill: prompts encoded once on CPU (T5/CLIP freed, cached on disk), transformer bf16 or
+  GGUF Q8_0..Q3_K_S chosen from free VRAM, VAE tiling, sequential offload as last resort
+- Qwen3.5: optional NF4 (--vlm-quant 4bit), thinking off by default, reply saved before parsing
+- one heavy model on the GPU at a time (GpuSlot), SHARP moved to CPU during layered steps
+- per-step peak VRAM in stage2_layered/vram_report.json and stage0_vram.json
+- fix: parse VLM reply after </think>, first JSON object with items (duplicated answers)
+- fix: plane fit SVD with full_matrices=False (200k points tried to allocate N x N)
+- --preset demo-8gb, --flux-quant, --flux-max-side, --offload-sharp/--keep-sharp; eval applies presets
+- 52 CPU tests
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ README.md                      |   1 +
+ RUN_DEMO.md                    | 109 ++++++++++++++------
+ demo_steps/canvas_inpaint.py   |   5 +
+ demo_steps/cli.py              |  38 +++++--
+ demo_steps/config.py           |  28 ++++++
+ demo_steps/core.py             |   9 +-
+ demo_steps/layered_pipeline.py | 108 ++++++++++++--------
+ demo_steps/models.py           | 178 +++++++++++++++++++++++++++------
+ demo_steps/scene_parse.py      |  28 +++++-
+ demo_steps/shape_depth.py      |   2 +-
+ demo_steps/vram.py             | 139 +++++++++++++++++++++++++
+ eval_wildrgbd_unified.py       |   8 +-
+ requirements.txt               |  12 ++-
+ run_unified_pipeline.py        |  10 ++
+ tests/test_cli_preset.py       |  49 +++++++++
+ tests/test_core_smoke.py       |  27 +++++
+ tests/test_scene_parse.py      |  15 +++
+ tests/test_shape_depth.py      |  11 ++
+ tests/test_vram.py             | 117 ++++++++++++++++++++++
+ 19 files changed, 773 insertions(+), 121 deletions(-)
+ create mode 100644 demo_steps/config.py
+ create mode 100644 demo_steps/vram.py
+ create mode 100644 tests/test_cli_preset.py
+ create mode 100644 tests/test_vram.py
+
+diff --git a/README.md b/README.md
+index 10911a8..cce4850 100644
+--- a/README.md
++++ b/README.md
+@@ -42,6 +42,7 @@ flowchart LR
+ 
+ ```bash
+ python run_unified_pipeline.py --image photo.jpg --preset demo -o outputs/photo_demo
++python run_unified_pipeline.py --image photo.jpg --preset demo-8gb -o outputs/photo_8gb   # 8 GB 顯卡
+ python -m pytest tests -q   # CPU 單元測試
+ ```
+ 
+diff --git a/RUN_DEMO.md b/RUN_DEMO.md
+index 7809243..5c491df 100644
+--- a/RUN_DEMO.md
++++ b/RUN_DEMO.md
+@@ -1,39 +1,80 @@
+ # SHARP_DEMO 步驟（`--bg-mode layered`）執行說明
+ 
+ 分支 `demo-steps` 把 demo 的 8 步加進統一 pipeline，現有 Stage 0–3 不變（預設仍是 `--bg-mode recursive`）。
++8 GB 顯卡（例如 RTX 3070 Laptop）用 `--preset demo-8gb`；16 GB 以上用 `--preset demo`。
+ 
+-## 1. 套用
+-```bash
+-# 在 CVPDL-SHARP-Unified 的 clone 裡
+-git fetch /path/to/demo-steps.bundle demo-steps:demo-steps && git checkout demo-steps
+-# 或：git am demo-steps.patch
++## 0. 新電腦需求（估計）
++| 項目 | 需求 |
++|---|---|
++| 顯卡 | NVIDIA，8 GB 以上，裝好最新驅動 |
++| RAM | 16 GB 以上；32 GB 較穩（T5 在 CPU 上編碼 prompt 約用 10 GB） |
++| 硬碟 | 約 45 GB：環境約 8 GB、SHARP 約 2.5 GB、Qwen3.5-4B 約 10 GB、SAM 2.1 約 1 GB、FLUX GGUF Q3/Q4 各 5–7 GB、FLUX 的 T5+CLIP+VAE 約 10 GB |
++| Hugging Face | 在 black-forest-labs/FLUX.1-Fill-dev 頁面同意授權（你本人），新電腦上 `huggingface-cli login` |
++
++FLUX 主體在 8 GB 版用 GGUF（YarvixPA/FLUX.1-Fill-dev-gguf），不會下載 24 GB 的 bf16 主體。
++
++## 1. 取得程式（Windows PowerShell）
++```powershell
++cd C:\Users\james\Documents\Master
++# 還沒 clone 才需要這行
++git clone https://github.com/tingyilin91/CVPDL-SHARP-Unified
++cd CVPDL-SHARP-Unified
++git fetch C:\path\to\demo-steps.bundle demo-steps:demo-steps   # bundle 下載到哪就填哪
++git checkout demo-steps
++# 或在 main 上：git am C:\path\to\demo-steps.patch
+ ```
++已經有舊版 demo-steps 分支（第一次的 bundle）時，用 `git fetch ... demo-steps:demo-steps --force` 覆蓋。
+ 
+-## 2. 額外安裝（只裝你要用的）
+-```bash
+-pip install pytest
+-pip install "transformers>=4.57" accelerate            # Qwen3.5-4B（第 2 步）、Depth Anything v2
+-pip install "git+https://github.com/facebookresearch/sam2.git"   # SAM 2.1（第 2 步）
+-pip install "diffusers>=0.30" sentencepiece protobuf   # FLUX.1 Fill dev（第 7 步，需在 HF 同意授權並 huggingface-cli login）
+-pip install simple-lama-inpainting                     # LaMa 打底（沒有就自動用 Telea）
+-pip install "git+https://github.com/cvg/GeoCalib"      # 重力方向（沒有就退回相機 y 軸）
++## 2. 建環境
++```powershell
++conda create -n sharp python=3.13 -y
++conda activate sharp
++# 先裝 apple/ml-sharp（含 CUDA 版 PyTorch 與 gsplat），照它 README：
++git clone https://github.com/apple/ml-sharp ..\ml-sharp
++pip install -r ..\ml-sharp\requirements.txt
++sharp --help                       # 確認 ml-sharp 裝好
++python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
++
++# 本專案與 demo 步驟
++pip install -r requirements.txt    # 含 diffusers>=0.32、gguf、bitsandbytes、sentencepiece
++pip install "transformers>=4.57" accelerate pytest
++pip install "git+https://github.com/facebookresearch/sam2.git"   # SAM 2.1
++pip install simple-lama-inpainting                               # 選配：LaMa 打底（沒有就用 Telea）
++pip install "git+https://github.com/cvg/GeoCalib"                # 選配：重力方向（沒有就用相機 y 軸）
++huggingface-cli login
+ ```
++Qwen3.5 需要很新的 transformers；若載入失敗，改裝 `pip install git+https://github.com/huggingface/transformers`。
+ 
+ ## 3. 先跑 CPU 測試（不需要 GPU、不需要模型）
+-```bash
++```powershell
+ python -m pytest tests -q
+ ```
++應該是 52 passed。
+ 
+-## 4. 單張圖片（demo 設定）
+-```bash
+-python run_unified_pipeline.py --image path/to/photo.jpg --preset demo -o outputs/photo_demo
++## 4. 單張圖片
++```powershell
++# 8 GB 顯卡
++python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb -o outputs\photo_8gb
++# 16 GB 以上
++python run_unified_pipeline.py --image path\to\photo.jpg --preset demo -o outputs\photo_demo
+ ```
+-`--preset demo` = `--no-fg --bg-mode layered --orbit-deg 12 --demo-yaw-range 12`（明確給的參數優先）。
+-輸出在 `outputs/photo_demo/stage2_layered/`：
+-- `scene_layout.json`、`scene_masks.npz`：第 2 步結果，可以手改後重跑（加 `--reparse` 才會重新讀圖）
+-- `vlm_reply.txt`：Qwen 原始回答
++- `--preset demo` = `--no-fg --bg-mode layered --orbit-deg 12 --demo-yaw-range 12`
++- `--preset demo-8gb` 另加 `--vlm-quant 4bit --flux-max-side 768`（明確給的參數優先）
++- 兩者都會在第 2 步前把 SHARP 移回 CPU（`--keep-sharp` 可關），同一時間 GPU 上只有一個大模型。
++- FLUX 主體 `--flux-quant auto` 依載入時的剩餘顯存挑：bf16 → Q8_0 → Q5_K_S → Q4_K_S → Q3_K_S；
++  8 GB 筆電在 768 邊長下多半會挑 Q3_K_S。想試 Q4：`--flux-quant Q4_K_S`（放不下時會改成逐層 offload，很慢）。
++- 第一次跑會下載所有權重；之後可設 `$env:HF_HUB_OFFLINE=1`。
++
++輸出在 `outputs\...\stage2_layered\`：
++- `vram_report.json`：**每步峰值顯存**、失敗在哪一步、FLUX 用了哪個量化、模型上下卡順序。出錯先看這個。
++- `..\stage0_vram.json`：Stage 0 SHARP 峰值顯存
++- `scene_layout.json`、`scene_masks.npz`：第 2 步結果，可手改後重跑（加 `--reparse` 才會重新讀圖）
++- `vlm_reply.txt`：Qwen 原始回答（解析失敗也會留下）
+ - `inpaint_A_outpaint.png`、`inpaint_B_object_removed.png`、`revealed_mask.png`、`object_mask.png`
+-- `layered_report.json`：每步的數字（移動點數、切斷點數、露出像素、外擴寬度、種子分數、新增點數、標籤統計）
++- `layered_report.json`：每步的數字與 `vram` 欄
++
++Windows 注意：NVIDIA 驅動可能在顯存不夠時偷用系統記憶體（工作管理員的「共用 GPU 記憶體」上升），
++這時不會 OOM 但會非常慢。若第 7 步異常慢，看 `vram_report.json` 的峰值是否接近 8 GB，改用 Q3_K_S 或降 `--flux-max-side 640`。
+ 
+ ## 5. 消融開關
+ | 開關 | 關掉時 |
+@@ -44,23 +85,25 @@ python run_unified_pipeline.py --image path/to/photo.jpg --preset demo -o output
+ | `--orbit-axis camera` | 繞相機 y 軸（不用 GeoCalib） |
+ | `--no-cut-rubber-sheet` | 不切橡皮膜 |
+ | `--no-back-layer` / `--no-outpaint` | 不補物體背後 / 畫框外 |
+-| `--flux-seeds 0` | 只跑一個種子 |
++| `--flux-seeds 0` | 只跑一個種子（省一半第 7 步時間） |
+ | `--no-gen-color-fix`、`--no-depth-prior`、`--prefill telea` | 對應的小步驟 |
+ | `--bg-mode recursive` | 改回補圖後重跑 SHARP（「重跑 SHARP vs 後方深度」消融） |
+-| `--enable-fg` | 加上 Stage 1 物體背面補全（大角度選配） |
++| `--enable-fg` | 加上 Stage 1 物體背面補全（大角度選配；8 GB 未驗證） |
+ 
+ ## 6. WildRGB-D 評測（加小角度與 demo 欄）
+-```bash
+-python eval_wildrgbd_unified.py --scenes 10 --methods sharp,demo,unified \
+-  --target-angles 5,10,12,15,30,45,60,90,120 --renderer gsplat -o outputs/eval_demo
++```powershell
++python eval_wildrgbd_unified.py --scenes 10 --methods sharp,demo --preset demo-8gb `
++  --target-angles 5,10,12,15,30,45,60,90,120 --renderer gsplat -o outputs\eval_demo_8gb
+ ```
+ - 小於 15° 的目標角度容許誤差是 30%（最少 1°），且不會選到輸入影格本身。
+ - `results.json` 已有的場景會被跳過，加新方法時請換新的輸出資料夾。
+-- 只比 demo 消融可用 `--methods sharp,demo` 搭配上面的開關，各開一個輸出資料夾。
+ 
+ ## 7. 還沒驗證的地方（雲端沒有 GPU）
+-- CPU 測試涵蓋第 2–8 步的幾何與流程（假 SHARP / 假 VLM / 假 FLUX）；接 SHARP、gsplat 與真模型的程式只確認過能編譯。
+-- 預設模型 ID `Qwen/Qwen3.5-4B` 照 demo 說明填的；若 HF 上名稱不同，用 `--vlm-model` 改。
+-- GeoCalib 的回傳欄位依版本可能不同；讀不到時會記 warning 並退回相機 y 軸，不會中斷。
+-- layered 模式不跑 Stage 3 gsplat 微調（demo 是直接合併）。
+-- 長直線拉直（第 3 步的一部分）還沒做。
++- CPU 測試涵蓋第 2–8 步的幾何與流程、顯存工具（量化選擇、模型輪替、峰值紀錄、prompt 快取）與 preset；
++  接 SHARP、gsplat 與真模型的程式只確認過能編譯。
++- 5070 Ti 實跑發現並已修正：Qwen3.5 思考輸出 + 重複 JSON 的解析、20 萬點平面擬合的 SVD 記憶體。
++- 第 7 步的估計：FLUX activations 依畫布面積估算；實際以 `vram_report.json` 為準。
++- `enable_sequential_cpu_offload` 搭配 GGUF 主體沒驗證過；只在剩餘顯存連 Q3 都放不下時才會用到。
++- Qwen 4-bit 的標籤品質未和 bf16 比較過；有問題可先用 16 GB 電腦跑一次存 `scene_layout.json`，再帶到筆電用快取。
++- GeoCalib 的回傳欄位依版本可能不同；讀不到時退回相機 y 軸，不會中斷。
++- layered 模式不跑 Stage 3 gsplat 微調；長直線拉直還沒做。
+diff --git a/demo_steps/canvas_inpaint.py b/demo_steps/canvas_inpaint.py
+index 7726ca2..bdf0ea3 100644
+--- a/demo_steps/canvas_inpaint.py
++++ b/demo_steps/canvas_inpaint.py
+@@ -89,6 +89,11 @@ class CanvasCompleter:
+         self.color_fix = color_fix
+         self.band = band
+ 
++    def prepare(self, prompts: list[str]) -> None:
++        """Tell the backend every prompt up front (FLUX encodes them once with T5 on the CPU)."""
++        if hasattr(self.backend, "prepare"):
++            self.backend.prepare(prompts)
++
+     def complete(self, rgb: np.ndarray, mask: np.ndarray, prompt: str) -> tuple[np.ndarray, dict]:
+         m = mask.astype(bool)
+         base = self.prefill(rgb, m) if self.prefill is not None else rgb
+diff --git a/demo_steps/cli.py b/demo_steps/cli.py
+index 5f1e73b..7cef0fe 100644
+--- a/demo_steps/cli.py
++++ b/demo_steps/cli.py
+@@ -7,15 +7,19 @@ import functools
+ import click
+ 
+ from .core import LayeredConfig
+-from .layered_pipeline import DemoModelConfig
++from .config import DemoModelConfig
++from .vram import FLUX_QUANT_CHOICES
+ 
+ _OPTS = [
+     click.option("--bg-mode", type=click.Choice(["recursive", "layered"]), default="recursive", show_default=True,
+                  help="recursive: 現有 Stage 2（補圖後重跑 SHARP）；layered: demo 第 2-8 步（補出像素取後方深度）"),
+-    click.option("--preset", type=click.Choice(["none", "demo"]), default="none", show_default=True,
+-                 help="demo = --no-fg --bg-mode layered --orbit-deg 12 --demo-yaw-range 12（明確給的參數優先）"),
++    click.option("--preset", type=click.Choice(["none", "demo", "demo-8gb"]), default="none", show_default=True,
++                 help="demo = --no-fg --bg-mode layered --orbit-deg 12 --demo-yaw-range 12；"
++                      "demo-8gb 另加 --vlm-quant 4bit --flux-max-side 768（8 GB 顯卡）。明確給的參數優先"),
+     click.option("--parse", "parse_mode", type=click.Choice(["vlm", "rembg"]), default="vlm", show_default=True, help="第 2 步：Qwen+SAM 或 rembg 單一前景"),
+     click.option("--vlm-model", type=str, default="Qwen/Qwen3.5-4B", show_default=True),
++    click.option("--vlm-quant", type=click.Choice(["none", "4bit"]), default="none", show_default=True, help="Qwen 權重 4-bit（bitsandbytes NF4，約 3.5 GB）"),
++    click.option("--vlm-thinking/--no-vlm-thinking", default=False, show_default=True, help="讓 Qwen3.5 先推理再回答（慢）"),
+     click.option("--sam-model", type=str, default="facebook/sam2.1-hiera-large", show_default=True),
+     click.option("--reparse", is_flag=True, help="忽略 scene_layout.json 快取重新讀圖"),
+     click.option("--shape-depth/--no-shape-depth", default=True, show_default=True, help="第 3 步：依形狀修深度"),
+@@ -28,6 +32,10 @@ _OPTS = [
+     click.option("--outpaint/--no-outpaint", default=True, show_default=True, help="第 6-8 步：畫框外（A 版）"),
+     click.option("--flux-seeds", type=str, default="0,1", show_default=True, help="第 7 步：亂數種子，依接縫挑最好的"),
+     click.option("--flux-model", type=str, default="black-forest-labs/FLUX.1-Fill-dev", show_default=True),
++    click.option("--flux-quant", type=click.Choice(list(FLUX_QUANT_CHOICES)), default="auto", show_default=True,
++                 help="FLUX transformer 權重：auto 依剩餘顯存挑 bf16/Q8_0/Q5_K_S/Q4_K_S/Q3_K_S（GGUF）"),
++    click.option("--flux-max-side", type=int, default=1024, show_default=True, help="FLUX 畫布長邊（顯存與時間約隨面積）"),
++    click.option("--offload-sharp/--keep-sharp", default=True, show_default=True, help="layered 前把 SHARP 移回 CPU"),
+     click.option("--flux-steps", type=int, default=28, show_default=True),
+     click.option("--flux-guidance", type=float, default=30.0, show_default=True),
+     click.option("--prefill", type=click.Choice(["lama", "telea"]), default="lama", show_default=True),
+@@ -36,8 +44,8 @@ _OPTS = [
+ ]
+ 
+ DEMO_KEYS = [
+-    "bg_mode", "preset", "parse_mode", "vlm_model", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
+-    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "flux_seeds", "flux_model", "flux_steps",
++    "bg_mode", "preset", "parse_mode", "vlm_model", "vlm_quant", "vlm_thinking", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
++    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
+     "flux_guidance", "prefill", "gen_color_fix", "depth_prior",
+ ]
+ 
+@@ -67,8 +75,13 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
+     mcfg = DemoModelConfig(
+         parse=d["parse_mode"],
+         vlm_model=d["vlm_model"],
++        vlm_quant=d["vlm_quant"],
++        vlm_thinking=d["vlm_thinking"],
+         sam_model=d["sam_model"],
+         flux_model=d["flux_model"],
++        flux_quant=d["flux_quant"],
++        flux_max_side=d["flux_max_side"],
++        offload_sharp=d["offload_sharp"],
+         flux_steps=d["flux_steps"],
+         flux_guidance=d["flux_guidance"],
+         prefill=d["prefill"],
+@@ -78,13 +91,20 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
+     return cfg, mcfg
+ 
+ 
++PRESETS = {
++    "demo": dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0),
++    "demo-8gb": dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0,
++                     vlm_quant="4bit", vlm_thinking=False, flux_quant="auto", flux_max_side=768, offload_sharp=True),
++}
++
++
+ def apply_preset(ctx: click.Context, kwargs: dict) -> dict:
+-    """--preset demo fills defaults the user did not set explicitly."""
+-    if kwargs.get("preset") != "demo":
++    """--preset fills values the user did not set explicitly on the command line."""
++    preset = PRESETS.get(kwargs.get("preset"))
++    if not preset:
+         return kwargs
+     src = click.core.ParameterSource
+-    defaults = dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0)
+-    for k, v in defaults.items():
++    for k, v in preset.items():
+         if k in kwargs and ctx.get_parameter_source(k) in (src.DEFAULT, None):
+             kwargs[k] = v
+     return kwargs
+diff --git a/demo_steps/config.py b/demo_steps/config.py
+new file mode 100644
+index 0000000..90c3b7f
+--- /dev/null
++++ b/demo_steps/config.py
+@@ -0,0 +1,28 @@
++"""Model settings for the demo steps (torch-free so the CLI and its tests import without a GPU stack)."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass, field
++
++from .vram import FLUX_GGUF_REPO
++
++
++@dataclass
++class DemoModelConfig:
++    parse: str = "vlm"  # vlm | rembg
++    vlm_model: str = "Qwen/Qwen3.5-4B"
++    vlm_quant: str = "none"  # none | 4bit (bitsandbytes NF4)
++    vlm_thinking: bool = False  # Qwen3.5 reasoning before the answer (slow, not needed for the layout JSON)
++    sam_model: str = "facebook/sam2.1-hiera-large"
++    flux_model: str = "black-forest-labs/FLUX.1-Fill-dev"  # config, VAE, text encoders
++    flux_quant: str = "auto"  # auto | bf16 | Q8_0 | Q6_K | Q5_K_S | Q4_K_S | Q3_K_S
++    flux_gguf_repo: str = FLUX_GGUF_REPO
++    flux_max_side: int = 1024
++    flux_steps: int = 28
++    flux_guidance: float = 30.0
++    prefill: str = "lama"  # lama | telea
++    gravity: str = "geocalib"  # geocalib | camera
++    depth_prior: bool = True
++    depth_prior_model: str = "depth-anything/Depth-Anything-V2-Small-hf"
++    offload_sharp: bool = True  # move SHARP to CPU before the layered steps
++    extra: dict = field(default_factory=dict)
+diff --git a/demo_steps/core.py b/demo_steps/core.py
+index 887183e..b29b687 100644
+--- a/demo_steps/core.py
++++ b/demo_steps/core.py
+@@ -255,7 +255,13 @@ def run_layered_core(
+     med_depth = float(np.median(scene.means[near, 2][scene.means[near, 2] > 0]))
+     min_dist = cfg.dedup_ratio * med_depth
+     prompt = layout.background or "the background scene, photorealistic, matching lighting"
++    edges = "; ".join(f"{k}: {v}" for k, v in layout.edges.items() if v)
++    prompt_a = prompt + (f". Beyond the frame: {edges}" if edges else "")
+     n_before = len(scene.means)
++    if completer is not None:
++        wanted = ([prompt] if revealed.any() else []) + ([prompt_a] if any(margins.values()) else [])
++        if wanted:
++            completer.prepare(list(dict.fromkeys(wanted)))
+     if completer is not None and revealed.any():
+         img_b, info_b = completer.complete(rgb_u8, obj, prompt)
+         images["inpaint_B_object_removed"] = img_b
+@@ -265,8 +271,7 @@ def run_layered_core(
+         rep["layer_B"] = dict(info_b, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()))
+     if completer is not None and any(margins.values()):
+         canvas, cmask = make_outpaint_canvas(rgb_u8, margins)
+-        edges = "; ".join(f"{k}: {v}" for k, v in layout.edges.items() if v)
+-        img_a, info_a = completer.complete(canvas, cmask, prompt + (f". Beyond the frame: {edges}" if edges else ""))
++        img_a, info_a = completer.complete(canvas, cmask, prompt_a)
+         images["inpaint_A_outpaint"] = img_a
+         prior = prior_fn(img_a) if prior_fn is not None else None
+         depth_all = zbuffer_depth(scene.means[: n_before], K, W, H)  # includes the far field
+diff --git a/demo_steps/layered_pipeline.py b/demo_steps/layered_pipeline.py
+index a27f4a4..796ba82 100644
+--- a/demo_steps/layered_pipeline.py
++++ b/demo_steps/layered_pipeline.py
+@@ -9,7 +9,6 @@ from __future__ import annotations
+ import json
+ import logging
+ import time
+-from dataclasses import dataclass, field
+ from pathlib import Path
+ 
+ import numpy as np
+@@ -17,6 +16,7 @@ import torch
+ 
+ from . import TAG_G0
+ from .canvas_inpaint import CanvasCompleter
++from .config import DemoModelConfig  # noqa: F401  (re-exported)
+ from .core import LayeredConfig, SceneArrays, run_layered_core
+ from .layer_lift import srgb_to_linear
+ from .models import (
+@@ -28,28 +28,24 @@ from .models import (
+     make_prefill,
+     rembg_layout,
+ )
+-from .scene_parse import SceneLayout, layout_from_json, layout_to_json, sanity_check, union_mask
++from .scene_parse import SceneLayout, layout_from_json, layout_to_json, parse_layout_json, sanity_check, union_mask
++from .vram import GpuSlot, MemoryLog, torch_memory
+ 
+ LOGGER = logging.getLogger(__name__)
+ 
+ 
+-@dataclass
+-class DemoModelConfig:
+-    parse: str = "vlm"  # vlm | rembg
+-    vlm_model: str = "Qwen/Qwen3.5-4B"
+-    sam_model: str = "facebook/sam2.1-hiera-large"
+-    flux_model: str = "black-forest-labs/FLUX.1-Fill-dev"
+-    flux_steps: int = 28
+-    flux_guidance: float = 30.0
+-    prefill: str = "lama"  # lama | telea
+-    gravity: str = "geocalib"  # geocalib | camera
+-    depth_prior: bool = True
+-    depth_prior_model: str = "depth-anything/Depth-Anything-V2-Small-hf"
+-    extra: dict = field(default_factory=dict)
+-
+-
+-def parse_scene(rgb_u8: np.ndarray, out_dir: Path, mcfg: DemoModelConfig, object_mask: np.ndarray | None = None, reparse: bool = False):
++def parse_scene(
++    rgb_u8: np.ndarray,
++    out_dir: Path,
++    mcfg: DemoModelConfig,
++    object_mask: np.ndarray | None = None,
++    reparse: bool = False,
++    slot: GpuSlot | None = None,
++    memlog: MemoryLog | None = None,
++):
+     """Step 2 with a cache: out_dir/scene_layout.json + scene_masks.npz (hand-editable)."""
++    slot = slot or GpuSlot()
++    memlog = memlog or MemoryLog(None)
+     lay_p, mask_p = out_dir / "scene_layout.json", out_dir / "scene_masks.npz"
+     if lay_p.exists() and mask_p.exists() and not reparse:
+         layout = layout_from_json(lay_p.read_text(encoding="utf-8"))
+@@ -57,18 +53,22 @@ def parse_scene(rgb_u8: np.ndarray, out_dir: Path, mcfg: DemoModelConfig, object
+         masks = [npz[f"m{i}"] for i in range(len(layout.items))]
+         LOGGER.info("[Step 2] 使用快取的場景標註: %s", lay_p)
+         return layout, masks
++    out_dir.mkdir(parents=True, exist_ok=True)
+     if mcfg.parse == "vlm":
+-        parser = QwenLayoutParser(mcfg.vlm_model)
+-        layout, raw = parser.parse(rgb_u8)
+-        parser.unload()
+-        (out_dir / "vlm_reply.txt").write_text(raw, encoding="utf-8")
+-        seg = Sam2Segmenter(mcfg.sam_model)
+-        masks = seg.segment(rgb_u8, [it.box for it in layout.items]) if layout.items else []
+-        seg.unload()
++        parser = slot.acquire("qwen", QwenLayoutParser(mcfg.vlm_model, quant=mcfg.vlm_quant, thinking=mcfg.vlm_thinking))
++        with memlog.step("step2_qwen"):
++            raw = parser.describe(rgb_u8)
++        slot.release()
++        (out_dir / "vlm_reply.txt").write_text(raw, encoding="utf-8")  # kept even if parsing fails
++        h, w = rgb_u8.shape[:2]
++        layout = parse_layout_json(raw, w, h)
++        seg = slot.acquire("sam2", Sam2Segmenter(mcfg.sam_model))
++        with memlog.step("step2_sam"):
++            masks = seg.segment(rgb_u8, [it.box for it in layout.items]) if layout.items else []
++        slot.release()
+     else:
+         layout, masks = rembg_layout(rgb_u8, object_mask)
+     layout, masks = sanity_check(layout, masks)
+-    out_dir.mkdir(parents=True, exist_ok=True)
+     lay_p.write_text(layout_to_json(layout), encoding="utf-8")
+     np.savez_compressed(mask_p, **{f"m{i}": m for i, m in enumerate(masks)})
+     return layout, masks
+@@ -120,17 +120,20 @@ def run_layered_completion(
+     if rgb0.shape[:2] != (H, W):
+         rgb0 = cv2.resize(rgb0, (W, H), interpolation=cv2.INTER_AREA)
+     t0 = time.time()
++    slot, memlog = GpuSlot(), MemoryLog(torch_memory())
++    LOGGER.info("[VRAM] layered 開始時剩餘 %s GB", None if memlog.free_gb() is None else round(memlog.free_gb(), 2))
+ 
+     # Step 2
+-    layout, masks = parse_scene(rgb0, output_dir, mcfg, object_mask=object_mask_np, reparse=reparse)
++    layout, masks = parse_scene(rgb0, output_dir, mcfg, object_mask=object_mask_np, reparse=reparse, slot=slot, memlog=memlog)
+     LOGGER.info("[Step 2] %d 個標籤: %s", len(layout.items), [(i.label, i.kind, i.shape) for i in layout.items])
+ 
+     # Gravity (extras)
+     gravity = None
+     if mcfg.gravity == "geocalib":
+-        est = GeoCalibEstimator()
+-        gravity, f_geo = est.estimate(rgb0)
+-        est.unload()
++        est = slot.acquire("geocalib", GeoCalibEstimator())
++        with memlog.step("geocalib"):
++            gravity, f_geo = est.estimate(rgb0)
++        slot.release()
+         LOGGER.info("[GeoCalib] gravity=%s f=%s (EXIF/meta f=%.1f)", gravity, f_geo, f_px)
+ 
+     # Step 4 pivot: on the subject
+@@ -143,20 +146,46 @@ def run_layered_completion(
+     sc = _to_arrays(g_in, f_px, W, H, meta.color_space)
+     tags = np.zeros(len(sc.means), dtype=np.int64) if base_tags is None else base_tags.detach().cpu().numpy().astype(np.int64)
+ 
+-    flux = FluxCanvasBackend(mcfg.flux_model, mcfg.flux_steps, mcfg.flux_guidance)
+-    completer = CanvasCompleter(backend=flux, seeds=cfg.seeds, prefill=make_prefill(mcfg.prefill), color_fix=cfg.gen_color_fix)
+-    prior = DepthAnythingPrior(mcfg.depth_prior_model) if mcfg.depth_prior else None
++    flux = FluxCanvasBackend(
++        mcfg.flux_model, mcfg.flux_steps, mcfg.flux_guidance, max_side=mcfg.flux_max_side, quant=mcfg.flux_quant, gguf_repo=mcfg.flux_gguf_repo
++    )
++
++    class _FluxOnSlot:
++        """FLUX through the slot (nothing else on the GPU), peak memory logged per generation."""
++
++        def prepare(self, prompts):
++            slot.release()  # T5 runs on the CPU; free the GPU before the transformer loads
++            flux.prepare(prompts)
++
++        def __call__(self, rgb, mask, prompt, seed):
++            slot.acquire("flux", flux)
++            with memlog.step("step7_flux"):
++                return flux(rgb, mask, prompt, seed)
++
++    completer = CanvasCompleter(backend=_FluxOnSlot(), seeds=cfg.seeds, prefill=make_prefill(mcfg.prefill), color_fix=cfg.gen_color_fix)
++    prior_fn = None
++    if mcfg.depth_prior:
++        prior = DepthAnythingPrior(mcfg.depth_prior_model)
++
++        def prior_fn(img):
++            slot.acquire("depth_anything", prior)
++            with memlog.step("depth_prior"):
++                return prior(img)
+ 
+     def dedup_fn(existing, cand, min_dist):
+         keep = deduplicate_points(torch.from_numpy(existing).float(), torch.from_numpy(cand).float(), min_dist)
+         return keep.cpu().numpy()
+ 
+-    res = run_layered_core(
+-        sc, rgb0, layout, masks, completer, pivot.detach().cpu().numpy().astype(np.float64), gravity, cfg, tags, prior_fn=prior, dedup_fn=dedup_fn
+-    )
+-    flux.unload()
+-    if prior is not None:
+-        prior.unload()
++    try:
++        res = run_layered_core(
++            sc, rgb0, layout, masks, completer, pivot.detach().cpu().numpy().astype(np.float64), gravity, cfg, tags, prior_fn=prior_fn, dedup_fn=dedup_fn
++        )
++    finally:
++        slot.release()
++        (output_dir / "vram_report.json").write_text(
++            json.dumps(dict(peak_gb=memlog.as_dict(), failed_step=memlog.failed, flux=flux.choice, gpu_events=slot.events), indent=2),
++            encoding="utf-8",
++        )
+ 
+     for name, img in res.images.items():
+         arr = img.astype(np.uint8) * 255 if img.dtype == bool else img
+@@ -166,6 +195,7 @@ def run_layered_completion(
+ 
+     g_final = _from_arrays(g_in, res.scene, meta.color_space, device)
+     report = dict(res.report, layout=json.loads(layout_to_json(layout)), seconds_total=round(time.time() - t0, 2))
++    report["vram"] = dict(peak_gb=memlog.as_dict(), flux=flux.choice, gpu_events=slot.events)
+     report["tag_counts"] = {int(k): int(v) for k, v in zip(*np.unique(res.tags, return_counts=True))}
+     (output_dir / "layered_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False, default=float), encoding="utf-8")
+     return g_final, torch.from_numpy(res.tags).to(device), pivot, report
+diff --git a/demo_steps/models.py b/demo_steps/models.py
+index 347e0a5..9bc3331 100644
+--- a/demo_steps/models.py
++++ b/demo_steps/models.py
+@@ -1,10 +1,12 @@
+ """Adapters for the heavy models used by the SHARP_DEMO steps.
+ 
+-Each adapter loads lazily and can be unloaded so a 16 GB GPU only holds one model at a time.
++Each adapter loads lazily and can be unloaded; layered_pipeline keeps one of them on the GPU at a time
++(vram.GpuSlot), so the demo fits an 8 GB card with --preset demo-8gb.
+ None of these run in CI: unit tests use fakes with the same call signatures.
+   QwenLayoutParser   step 2  Qwen3.5-4B (any transformers image-text-to-text chat model)
+   Sam2Segmenter      step 2  SAM 2.1 box prompts (package `sam2`)
+-  FluxCanvasBackend  step 7  FLUX.1 Fill dev (diffusers FluxFillPipeline, CPU offload)
++  FluxCanvasBackend  step 7  FLUX.1 Fill dev: transformer bf16 or GGUF (Q8_0..Q3_K_S) picked by free VRAM,
++                             T5/CLIP prompt encoding once on the CPU, then freed
+   make_prefill       step 7  LaMa (simple-lama-inpainting) prefill, Telea fallback
+   GeoCalibEstimator  extras  gravity + focal (package `geocalib`)
+   DepthAnythingPrior extras  Depth Anything v2 relative inverse depth for the outpaint region
+@@ -18,6 +20,7 @@ import logging
+ import numpy as np
+ 
+ from .scene_parse import PROMPT, SceneItem, SceneLayout, parse_layout_json
++from .vram import FLUX_GGUF_REPO, PromptEmbedCache, choose_flux_quant, gguf_filename
+ 
+ LOGGER = logging.getLogger(__name__)
+ 
+@@ -34,19 +37,38 @@ def _free_cuda():
+ 
+ 
+ class QwenLayoutParser:
+-    def __init__(self, model_id: str = "Qwen/Qwen3.5-4B", max_new_tokens: int = 1024):
++    def __init__(self, model_id: str = "Qwen/Qwen3.5-4B", max_new_tokens: int = 1024, quant: str = "none", thinking: bool = False):
+         self.model_id = model_id
+         self.max_new_tokens = max_new_tokens
++        self.quant = quant
++        self.thinking = thinking
+         self.model = self.processor = None
+ 
+     def _load(self):
+         import torch
+         from transformers import AutoModelForImageTextToText, AutoProcessor
+ 
++        kw = dict(torch_dtype=torch.bfloat16, device_map="cuda" if torch.cuda.is_available() else None)
++        if self.quant == "4bit":
++            from transformers import BitsAndBytesConfig
++
++            # NF4 for the language model; the vision tower stays bf16 (small, and quality-sensitive).
++            kw["quantization_config"] = BitsAndBytesConfig(
++                load_in_4bit=True,
++                bnb_4bit_quant_type="nf4",
++                bnb_4bit_compute_dtype=torch.bfloat16,
++                bnb_4bit_use_double_quant=True,
++                llm_int8_skip_modules=["visual", "vision_tower", "vision_model", "lm_head"],
++            )
+         self.processor = AutoProcessor.from_pretrained(self.model_id)
+-        self.model = AutoModelForImageTextToText.from_pretrained(
+-            self.model_id, torch_dtype=torch.bfloat16, device_map="cuda" if torch.cuda.is_available() else None
+-        ).eval()
++        self.model = AutoModelForImageTextToText.from_pretrained(self.model_id, **kw).eval()
++
++    def _inputs(self, msgs):
++        kw = dict(add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt")
++        try:  # Qwen3.x chat templates take enable_thinking; others ignore or reject it
++            return self.processor.apply_chat_template(msgs, enable_thinking=self.thinking, **kw)
++        except TypeError:
++            return self.processor.apply_chat_template(msgs, **kw)
+ 
+     def describe(self, rgb_u8: np.ndarray) -> str:
+         import torch
+@@ -55,9 +77,7 @@ class QwenLayoutParser:
+         if self.model is None:
+             self._load()
+         msgs = [{"role": "user", "content": [{"type": "image", "image": Image.fromarray(rgb_u8)}, {"type": "text", "text": PROMPT}]}]
+-        inputs = self.processor.apply_chat_template(
+-            msgs, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+-        ).to(self.model.device)
++        inputs = self._inputs(msgs).to(self.model.device)
+         with torch.no_grad():
+             out = self.model.generate(**inputs, max_new_tokens=self.max_new_tokens, do_sample=False)
+         return self.processor.batch_decode(out[:, inputs["input_ids"].shape[1] :], skip_special_tokens=True)[0]
+@@ -113,36 +133,129 @@ def rembg_layout(rgb_u8: np.ndarray, object_mask: np.ndarray | None = None) -> t
+     return layout, [m]
+ 
+ 
++def _prompt_cache_dir():
++    import os
++    from pathlib import Path
++
++    d = Path(os.environ.get("CVPDL_CACHE", Path.home() / ".cache" / "cvpdl")) / "flux_prompt_embeds"
++    d.mkdir(parents=True, exist_ok=True)
++    return d
++
++
+ class FluxCanvasBackend:
+-    """(rgb, mask, prompt, seed) -> rgb with FLUX.1 Fill dev on the whole canvas."""
++    """(rgb, mask, prompt, seed) -> rgb with FLUX.1 Fill dev on the whole canvas.
+ 
+-    def __init__(self, model_id: str = "black-forest-labs/FLUX.1-Fill-dev", steps: int = 28, guidance: float = 30.0, max_side: int = 1024):
++    Memory plan (fits 8 GB): prompts are encoded once with T5 + CLIP on the CPU (cached on disk) and the
++    text encoders are freed; then only the transformer (bf16, or a GGUF quant chosen from free VRAM) and the
++    VAE (tiled) go to the GPU. `choice` records what was used.
++    """
++
++    def __init__(
++        self,
++        model_id: str = "black-forest-labs/FLUX.1-Fill-dev",
++        steps: int = 28,
++        guidance: float = 30.0,
++        max_side: int = 1024,
++        quant: str = "auto",
++        gguf_repo: str = FLUX_GGUF_REPO,
++    ):
+         self.model_id, self.steps, self.guidance, self.max_side = model_id, steps, guidance, max_side
++        self.quant, self.gguf_repo = quant, gguf_repo
+         self.pipe = None
++        self.choice: dict = {}
++        self.prompts = PromptEmbedCache(self._encode, save_fn=self._save_emb, load_fn=self._load_emb)
+ 
+-    def __call__(self, rgb_u8: np.ndarray, mask: np.ndarray, prompt: str, seed: int) -> np.ndarray:
++    # --- text encoders (CPU only) ---
++    def _encode(self, prompt: str):
+         import torch
+         from diffusers import FluxFillPipeline
++
++        enc = FluxFillPipeline.from_pretrained(self.model_id, transformer=None, vae=None, torch_dtype=torch.bfloat16)
++        with torch.no_grad():
++            pe, pooled, _ = enc.encode_prompt(prompt=prompt, prompt_2=None, device=torch.device("cpu"), num_images_per_prompt=1, max_sequence_length=512)
++        out = (pe.detach().cpu(), pooled.detach().cpu())
++        del enc
++        gc.collect()
++        return out
++
++    def _save_emb(self, key, val):
++        import torch
++
++        torch.save({"pe": val[0], "pooled": val[1]}, _prompt_cache_dir() / f"{key}.pt")
++
++    def _load_emb(self, key):
++        import torch
++
++        p = _prompt_cache_dir() / f"{key}.pt"
++        if not p.exists():
++            return None
++        d = torch.load(p, map_location="cpu", weights_only=True)
++        return d["pe"], d["pooled"]
++
++    def prepare(self, prompts):
++        """Encode every prompt before the transformer is loaded (T5 never shares RAM/VRAM with it)."""
++        for p in prompts:
++            self.prompts.get(p)
++
++    # --- transformer + VAE ---
++    def _load(self):
++        import torch
++        from diffusers import FluxFillPipeline, FluxTransformer2DModel
++
++        free_gb = torch.cuda.mem_get_info()[0] / 2**30 if torch.cuda.is_available() else 0.0
++        q, offload = choose_flux_quant(free_gb, self.max_side, forced=self.quant)
++        LOGGER.info("[FLUX] 剩餘顯存 %.1f GB，畫布長邊 %d -> transformer %s，offload=%s", free_gb, self.max_side, q, offload)
++        if q == "bf16":
++            tr = FluxTransformer2DModel.from_pretrained(self.model_id, subfolder="transformer", torch_dtype=torch.bfloat16)
++        else:
++            from diffusers import GGUFQuantizationConfig
++            from huggingface_hub import hf_hub_download
++
++            path = hf_hub_download(self.gguf_repo, gguf_filename(q))
++            tr = FluxTransformer2DModel.from_single_file(
++                path,
++                quantization_config=GGUFQuantizationConfig(compute_dtype=torch.bfloat16),
++                config=self.model_id,
++                subfolder="transformer",
++                torch_dtype=torch.bfloat16,
++            )
++        pipe = FluxFillPipeline.from_pretrained(
++            self.model_id, transformer=tr, text_encoder=None, text_encoder_2=None, tokenizer=None, tokenizer_2=None, torch_dtype=torch.bfloat16
++        )
++        pipe.vae.enable_tiling()
++        if offload == "none":
++            pipe.to("cuda")
++        else:
++            pipe.enable_sequential_cpu_offload()  # slow but fits; streams layers from CPU RAM
++        pipe.set_progress_bar_config(disable=True)
++        self.pipe = pipe
++        self.choice = dict(weights=q, offload=offload, free_gb_at_load=round(free_gb, 2), max_side=self.max_side)
++
++    def __call__(self, rgb_u8: np.ndarray, mask: np.ndarray, prompt: str, seed: int) -> np.ndarray:
++        import torch
+         from PIL import Image
+ 
++        pe, pooled = self.prompts.get(prompt)  # before the transformer is on the GPU
+         if self.pipe is None:
+-            self.pipe = FluxFillPipeline.from_pretrained(self.model_id, torch_dtype=torch.bfloat16)
+-            self.pipe.enable_model_cpu_offload()
++            self._load()
+         h, w = rgb_u8.shape[:2]
+         s = min(1.0, self.max_side / max(w, h))
+         nw, nh = max(16, int(round(w * s / 16)) * 16), max(16, int(round(h * s / 16)) * 16)
+         img = Image.fromarray(rgb_u8).resize((nw, nh), Image.LANCZOS)
+         m = Image.fromarray((mask.astype(np.uint8) * 255)).resize((nw, nh), Image.NEAREST)
+-        out = self.pipe(
+-            prompt=prompt,
+-            image=img,
+-            mask_image=m,
+-            height=nh,
+-            width=nw,
+-            guidance_scale=self.guidance,
+-            num_inference_steps=self.steps,
+-            generator=torch.Generator(device="cpu").manual_seed(int(seed)),
+-        ).images[0]
++        dev = "cuda" if torch.cuda.is_available() else "cpu"
++        with torch.inference_mode():
++            out = self.pipe(
++                prompt_embeds=pe.to(dev, torch.bfloat16),
++                pooled_prompt_embeds=pooled.to(dev, torch.bfloat16),
++                image=img,
++                mask_image=m,
++                height=nh,
++                width=nw,
++                guidance_scale=self.guidance,
++                num_inference_steps=self.steps,
++                generator=torch.Generator(device="cpu").manual_seed(int(seed)),
++            ).images[0]
+         return np.array(out.resize((w, h), Image.LANCZOS))
+ 
+     def unload(self):
+@@ -151,24 +264,31 @@ class FluxCanvasBackend:
+ 
+ 
+ def make_prefill(kind: str = "lama"):
+-    """Return (rgb, mask) -> rgb. 'lama' uses simple-lama-inpainting if installed, else Telea."""
++    """Return (rgb, mask) -> rgb. 'lama' uses simple-lama-inpainting if installed, else Telea.
++
++    LaMa is loaded for each call and freed right after, so it never sits on the GPU next to FLUX.
++    """
+     import cv2
+ 
+-    lama = None
++    use_lama = False
+     if kind == "lama":
+         try:
+-            from simple_lama_inpainting import SimpleLama
++            import simple_lama_inpainting  # noqa: F401
+ 
+-            lama = SimpleLama()
++            use_lama = True
+         except Exception as e:  # noqa: BLE001
+             LOGGER.warning("LaMa 不可用（%s），改用 Telea 打底。", e)
+ 
+     def prefill(rgb_u8: np.ndarray, mask: np.ndarray) -> np.ndarray:
+         m = mask.astype(np.uint8) * 255
+-        if lama is not None:
++        if use_lama:
+             from PIL import Image
++            from simple_lama_inpainting import SimpleLama
+ 
++            lama = SimpleLama()
+             out = np.array(lama(Image.fromarray(rgb_u8), Image.fromarray(m)))[: rgb_u8.shape[0], : rgb_u8.shape[1]]
++            del lama
++            _free_cuda()
+             return np.where(mask[..., None], out, rgb_u8).astype(np.uint8)
+         return cv2.inpaint(rgb_u8, m, inpaintRadius=7, flags=cv2.INPAINT_TELEA)
+ 
+diff --git a/demo_steps/scene_parse.py b/demo_steps/scene_parse.py
+index de22680..7e1a376 100644
+--- a/demo_steps/scene_parse.py
++++ b/demo_steps/scene_parse.py
+@@ -48,11 +48,29 @@ class SceneLayout:
+ 
+ 
+ def _extract_json(text: str) -> dict:
+-    t = re.sub(r"```(?:json)?", "", text)
+-    i, j = t.find("{"), t.rfind("}")
+-    if i < 0 or j <= i:
+-        raise ValueError("no JSON object in VLM reply")
+-    return json.loads(t[i : j + 1])
++    """First complete JSON object after the model's reasoning; prefer one with "items".
++
++    Qwen3.5 may print its reasoning, then `</think>`, then the answer (sometimes twice).
++    """
++    t = text.rsplit("</think>", 1)[-1] if "</think>" in text else text
++    t = re.sub(r"```(?:json)?", "", t)
++    dec = json.JSONDecoder()
++    found = []
++    i = t.find("{")
++    while i != -1:
++        try:
++            obj, end = dec.raw_decode(t, i)
++        except json.JSONDecodeError:
++            i = t.find("{", i + 1)
++            continue
++        if isinstance(obj, dict):
++            found.append(obj)
++            if "items" in obj:
++                return obj
++        i = t.find("{", end)
++    if found:
++        return found[0]
++    raise ValueError("no JSON object in the VLM reply")
+ 
+ 
+ def parse_layout_json(text: str, width: int, height: int, box_scale: float = 1000.0) -> SceneLayout:
+diff --git a/demo_steps/shape_depth.py b/demo_steps/shape_depth.py
+index f1a01f1..5086811 100644
+--- a/demo_steps/shape_depth.py
++++ b/demo_steps/shape_depth.py
+@@ -132,7 +132,7 @@ def fit_plane_ransac(
+         raise ValueError("RANSAC found no plane")
+     q = pts[best]
+     c = q.mean(0)
+-    n = np.linalg.svd(q - c)[2][-1]
++    n = np.linalg.svd(q - c, full_matrices=False)[2][-1]  # never N x N
+     d = -n @ c
+     inl = np.abs(pts @ n + d) < thresh
+     if n[2] > 0:  # face the camera, consistent sign
+diff --git a/demo_steps/vram.py b/demo_steps/vram.py
+new file mode 100644
+index 0000000..0e193d2
+--- /dev/null
++++ b/demo_steps/vram.py
+@@ -0,0 +1,139 @@
++"""Fitting the demo into a small GPU (8 GB): FLUX weight choice, one model on the GPU at a time,
++peak-memory log per step, prompt-embedding cache. Pure Python so it is unit-tested without torch.
++
++FLUX.1 Fill dev GGUF sizes are from YarvixPA/FLUX.1-Fill-dev-gguf (direct conversion of the BFL weights).
++Activation sizes are estimates; the per-step peak log in layered_report.json is the real number.
++"""
++
++from __future__ import annotations
++
++import hashlib
++from contextlib import contextmanager
++from typing import Any, Callable
++
++FLUX_GGUF_REPO = "YarvixPA/FLUX.1-Fill-dev-gguf"
++FLUX_WEIGHTS_GB = {"bf16": 23.8, "Q8_0": 12.7, "Q6_K": 9.86, "Q5_K_S": 8.29, "Q4_K_S": 6.81, "Q3_K_S": 5.24}
++FLUX_AUTO_ORDER = ("bf16", "Q8_0", "Q5_K_S", "Q4_K_S", "Q3_K_S")
++FLUX_QUANT_CHOICES = ("auto",) + tuple(FLUX_WEIGHTS_GB)
++
++
++def gguf_filename(quant: str) -> str:
++    return f"flux1-fill-dev-{quant}.gguf"
++
++
++def flux_activation_gb(max_side: int) -> float:
++    """Rough peak activations + VAE for one FLUX Fill step at max_side x max_side (estimate)."""
++    return 0.4 + 1.0 * (max_side / 1024.0) ** 2
++
++
++def choose_flux_quant(free_gb: float, max_side: int, forced: str | None = None, margin_gb: float = 0.3) -> tuple[str, str]:
++    """Return (weights, offload). offload 'none' = whole transformer on the GPU,
++    'sequential' = stream layers from CPU RAM (slow, fits anything)."""
++    need = flux_activation_gb(max_side) + margin_gb
++    if forced and forced != "auto":
++        return forced, "none" if FLUX_WEIGHTS_GB[forced] + need <= free_gb else "sequential"
++    for q in FLUX_AUTO_ORDER:
++        if FLUX_WEIGHTS_GB[q] + need <= free_gb:
++            return q, "none"
++    return "Q4_K_S", "sequential"
++
++
++class GpuSlot:
++    """At most one heavy model on the GPU; acquiring another unloads the previous one."""
++
++    def __init__(self):
++        self.current = None
++        self.name = None
++        self.events: list[tuple[str, str]] = []
++
++    def acquire(self, name: str, model):
++        if self.current is model:
++            return model
++        self.release()
++        self.current, self.name = model, name
++        self.events.append(("load", name))
++        return model
++
++    def release(self):
++        if self.current is not None:
++            self.current.unload()
++            self.events.append(("unload", self.name))
++        self.current = self.name = None
++
++
++class TorchMemory:
++    def __init__(self, torch):
++        self.torch = torch
++
++    def reset_peak(self):
++        self.torch.cuda.empty_cache()
++        self.torch.cuda.reset_peak_memory_stats()
++
++    def peak_gb(self) -> float:
++        return self.torch.cuda.max_memory_allocated() / 2**30
++
++    def free_gb(self) -> float:
++        return self.torch.cuda.mem_get_info()[0] / 2**30
++
++
++def torch_memory():
++    """TorchMemory if CUDA is available, else None (logging becomes a no-op)."""
++    try:
++        import torch
++    except ImportError:
++        return None
++    return TorchMemory(torch) if torch.cuda.is_available() else None
++
++
++class MemoryLog:
++    """Peak GPU memory per named step (GB). A step that raises is kept and named in `failed`."""
++
++    def __init__(self, mem=None):
++        self.mem = mem
++        self.peaks: dict[str, float] = {}
++        self.failed: str | None = None
++
++    @contextmanager
++    def step(self, name: str):
++        if self.mem is None:
++            yield
++            return
++        self.mem.reset_peak()
++        try:
++            yield
++        except BaseException:
++            self.failed = name
++            raise
++        finally:
++            p = round(float(self.mem.peak_gb()), 2)
++            self.peaks[name] = max(p, self.peaks.get(name, 0.0))
++
++    def free_gb(self) -> float | None:
++        return None if self.mem is None else float(self.mem.free_gb())
++
++    def as_dict(self) -> dict[str, float]:
++        return dict(self.peaks)
++
++
++def prompt_key(prompt: str) -> str:
++    return hashlib.sha1(prompt.encode("utf-8")).hexdigest()[:16]
++
++
++class PromptEmbedCache:
++    """Encode each prompt once (T5 on the CPU), optionally persisted via save_fn/load_fn keyed by prompt_key."""
++
++    def __init__(self, encode_fn: Callable[[str], Any], save_fn=None, load_fn=None):
++        self.encode_fn, self.save_fn, self.load_fn = encode_fn, save_fn, load_fn
++        self.mem: dict[str, Any] = {}
++
++    def get(self, prompt: str):
++        k = prompt_key(prompt)
++        if k in self.mem:
++            return self.mem[k]
++        v = self.load_fn(k) if self.load_fn is not None else None
++        if v is None:
++            v = self.encode_fn(prompt)
++            if self.save_fn is not None:
++                self.save_fn(k, v)
++        self.mem[k] = v
++        return v
+diff --git a/eval_wildrgbd_unified.py b/eval_wildrgbd_unified.py
+index 85a307e..d1bf07b 100644
+--- a/eval_wildrgbd_unified.py
++++ b/eval_wildrgbd_unified.py
+@@ -44,7 +44,7 @@ from remote_zip import RemoteSplitZip
+ from run_multiview_pipeline import _load_sharp_predictor, run_multiview_pipeline
+ from run_unified_pipeline import run_unified_pipeline
+ from run_multiview_pipeline import _estimate_scene_pivot
+-from demo_steps.cli import build_configs, demo_options, pop_demo_kwargs
++from demo_steps.cli import apply_preset, build_configs, demo_options, pop_demo_kwargs
+ 
+ LOGGER = logging.getLogger(__name__)
+ 
+@@ -90,7 +90,9 @@ LOGGER = logging.getLogger(__name__)
+ @click.option("--methods", type=str, default="sharp,fg_only,bg_only,unified", show_default=True,
+               help="逗號分隔，可選 sharp,fg_only,bg_only,unified,demo（demo = layered 第 2-8 步、不跑 Stage 1）")
+ @demo_options
++@click.pass_context
+ def main(
++    ctx: click.Context,
+     sharp_ckpt: Path | None,
+     output_dir: Path,
+     data_dir: Path,
+@@ -144,7 +146,9 @@ def main(
+     sharp_net, sharp_predictor = _load_sharp_predictor(sharp_ckpt, device, use_fp16=True)
+     yaws = [float(x.strip()) for x in orbit_yaws.split(",") if x.strip()]
+ 
+-    demo_kw = pop_demo_kwargs(demo_kw)
++    pre = apply_preset(ctx, dict(demo_kw, demo_yaw_range=demo_yaw_range))  # e.g. --preset demo-8gb for the demo column
++    demo_yaw_range = pre.pop("demo_yaw_range")
++    demo_kw = pop_demo_kwargs(pre)
+     layered_cfg, model_cfg = build_configs(demo_kw)
+     angles = [float(a) for a in target_angles.split(",") if a.strip()]
+     method_order = [m.strip() for m in methods.split(",") if m.strip()]
+diff --git a/requirements.txt b/requirements.txt
+index a5f31cf..0786374 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -12,7 +12,7 @@ imageio-ffmpeg>=0.4.9
+ piq>=0.8.0
+ 
+ # Stage 1: Foreground 360° side completion (sharp-side-completion / Zero123++ v1.2)
+-diffusers>=0.30
++diffusers>=0.32          # FluxFillPipeline + GGUF need 0.32+
+ transformers>=4.40
+ accelerate>=0.30
+ rembg>=2.0.50
+@@ -21,3 +21,13 @@ onnxruntime>=1.17
+ # Stage 2: 2D background inpainting backends (install the one(s) you use):
+ # simple-lama-inpainting   # recommended fast automatic backend for Stage 2 pure background (--inpaint-backend lama)
+ # google-genai             # optional Gemini Image Editing API (--inpaint-backend gemini)
++
++# SHARP_DEMO layered steps (--bg-mode layered / --preset demo, demo-8gb)
++huggingface_hub>=0.23
++gguf>=0.10            # FLUX.1 Fill GGUF transformer (Q8_0..Q3_K_S) for 8-16 GB GPUs
++bitsandbytes>=0.45    # --vlm-quant 4bit (Qwen3.5 NF4)
++sentencepiece         # FLUX T5 tokenizer
++protobuf
++# sam2                  # SAM 2.1: pip install git+https://github.com/facebookresearch/sam2.git
++# geocalib              # optional gravity: pip install git+https://github.com/cvg/GeoCalib.git
++# simple-lama-inpainting
+diff --git a/run_unified_pipeline.py b/run_unified_pipeline.py
+index c535ec7..8666f83 100644
+--- a/run_unified_pipeline.py
++++ b/run_unified_pipeline.py
+@@ -149,6 +149,10 @@ def run_unified_pipeline(
+         LOGGER.info("========== [Stage 2 layered] SHARP_DEMO steps 2-8 (parse, shape depth, ±%.0f° path, rubber sheet, reveal, FLUX canvas, back-layer lift) ==========",
+                     (layered_cfg or LayeredConfig()).orbit_deg)
+         t_bg = time.time()
++        if (model_cfg or DemoModelConfig()).offload_sharp and sharp_net is not None:
++            sharp_net.to("cpu")  # layered steps never call SHARP again; give the GPU to Qwen/SAM/FLUX
++            torch.cuda.empty_cache()
++            LOGGER.info("[VRAM] SHARP 已移到 CPU，剩餘顯存 %.2f GB", torch.cuda.mem_get_info()[0] / 2**30)
+         g_final, _tags, pivot_l, layered_report = run_layered_completion(
+             g_in=g_stage1,
+             meta=meta,
+@@ -161,6 +165,8 @@ def run_unified_pipeline(
+             pivot_override=pivot_override,
+             reparse=reparse,
+         )
++        if (model_cfg or DemoModelConfig()).offload_sharp and sharp_net is not None:
++            sharp_net.to(g0.mean_vectors.device)  # back for the next image (eval loops over scenes)
+         if pivot_override is None:
+             pivot_override = pivot_l
+         timings["stage2_layered"] = round(time.time() - t_bg, 2)
+@@ -386,7 +392,11 @@ def main(
+         LOGGER.info("已載入快取的 Stage 0 SHARP .ply: %s", base_ply)
+     else:
+         LOGGER.info("[Stage 0] 推論原始 SHARP 場景: %s (%dx%d, f_px=%.1f)", image.name, w0, h0, f0)
++        torch.cuda.reset_peak_memory_stats()
+         g0 = predict_image(sharp_predictor, rgb0, f0, device)
++        peak0 = torch.cuda.max_memory_allocated() / 2**30
++        LOGGER.info("[VRAM] Stage 0 SHARP 峰值 %.2f GB", peak0)
++        (output_dir / "stage0_vram.json").write_text(json.dumps({"stage0_sharp_peak_gb": round(peak0, 2)}), encoding="utf-8")
+         save_ply(g0.to("cpu"), f0, (h0, w0), base_ply)
+         _, meta = load_ply(base_ply)
+ 
+diff --git a/tests/test_cli_preset.py b/tests/test_cli_preset.py
+new file mode 100644
+index 0000000..105ccc6
+--- /dev/null
++++ b/tests/test_cli_preset.py
+@@ -0,0 +1,49 @@
++import click
++from click.testing import CliRunner
++
++from demo_steps.cli import apply_preset, build_configs, demo_options, pop_demo_kwargs
++
++
++def _run(args):
++    seen = {}
++
++    @click.command()
++    @click.option("--no-fg", "enable_fg", flag_value=False, default=True)
++    @click.option("--demo-yaw-range", type=float, default=30.0)
++    @demo_options
++    @click.pass_context
++    def cmd(ctx, enable_fg, demo_yaw_range, **kw):
++        pre = apply_preset(ctx, dict(kw, enable_fg=enable_fg, demo_yaw_range=demo_yaw_range))
++        seen["pre"] = dict(pre)
++        cfg, mcfg = build_configs(pop_demo_kwargs(pre))
++        seen["cfg"], seen["mcfg"] = cfg, mcfg
++
++    res = CliRunner().invoke(cmd, args, catch_exceptions=False)
++    assert res.exit_code == 0, res.output
++    return seen
++
++
++def test_preset_8gb_sets_low_memory_options():
++    s = _run(["--preset", "demo-8gb"])
++    m = s["mcfg"]
++    assert s["pre"]["bg_mode"] == "layered" and s["pre"]["enable_fg"] is False
++    assert s["pre"]["demo_yaw_range"] == 12.0
++    assert m.vlm_quant == "4bit" and m.vlm_thinking is False
++    assert m.flux_quant == "auto" and m.flux_max_side == 768
++    assert m.offload_sharp is True
++
++
++def test_explicit_option_beats_preset():
++    s = _run(["--preset", "demo-8gb", "--flux-quant", "Q4_K_S", "--flux-max-side", "896"])
++    assert s["mcfg"].flux_quant == "Q4_K_S" and s["mcfg"].flux_max_side == 896
++
++
++def test_demo_preset_keeps_full_size():
++    s = _run(["--preset", "demo"])
++    assert s["mcfg"].vlm_quant == "none" and s["mcfg"].flux_max_side == 1024
++
++
++def test_no_preset_defaults():
++    s = _run([])
++    assert s["pre"]["bg_mode"] == "recursive"
++    assert s["mcfg"].flux_quant == "auto"
+diff --git a/tests/test_core_smoke.py b/tests/test_core_smoke.py
+index 6ebafcb..79722a6 100644
+--- a/tests/test_core_smoke.py
++++ b/tests/test_core_smoke.py
+@@ -99,3 +99,30 @@ def test_grid_dedup_drops_near_duplicates():
+     ex = np.array([[0.0, 0.0, 1.0]])
+     cand = np.array([[0.001, 0.0, 1.0], [5.0, 5.0, 5.0]])
+     assert grid_dedup(ex, cand, 0.01).tolist() == [False, True]
++
++
++class _RecordingFlux:
++    """Records the order of calls: all prompts must be known before the first generation,
++    so T5 can encode them on the CPU once and be freed before FLUX's transformer loads."""
++
++    def __init__(self):
++        self.calls = []
++
++    def prepare(self, prompts):
++        self.calls.append(("prepare", tuple(prompts)))
++
++    def __call__(self, rgb, mask, prompt, seed):
++        self.calls.append(("gen", prompt))
++        return _fake_flux(rgb, mask, prompt, seed)
++
++
++def test_prompts_prepared_before_first_generation():
++    scene, layout, masks = _fake_sharp_scene()
++    rgb = np.full((H, W, 3), 90, np.uint8)
++    flux = _RecordingFlux()
++    completer = CanvasCompleter(backend=flux, seeds=(0, 1), prefill=None)
++    run_layered_core(scene, rgb, layout, masks, completer, np.array([0.0, 0.0, 1.8]), gravity=None, cfg=LayeredConfig(), dedup_fn=grid_dedup)
++    assert flux.calls[0][0] == "prepare"
++    gen_prompts = {p for kind, p in flux.calls if kind == "gen"}
++    assert gen_prompts == set(flux.calls[0][1]) and len(gen_prompts) == 2
++    assert [k for k, _ in flux.calls].count("prepare") == 1
+diff --git a/tests/test_scene_parse.py b/tests/test_scene_parse.py
+index 190b414..d603422 100644
+--- a/tests/test_scene_parse.py
++++ b/tests/test_scene_parse.py
+@@ -42,3 +42,18 @@ def test_sanity_check_drops_empty_mask_and_bad_shape():
+ def test_json_round_trip():
+     lay = parse_layout_json(REPLY, width=200, height=100)
+     assert layout_from_json(layout_to_json(lay)) == lay
++
++
++def test_parse_reply_with_thinking_and_duplicate_json():
++    # Qwen3.5 on James's 5070 Ti: reasoning, then </think>, then the same JSON twice.
++    one = '{"items": [{"label": "cup", "kind": "object", "shape": "cylinder", "upright": true, "box": [100, 200, 300, 600]}], "edges": {"left": "wall"}, "background": "kitchen"}'
++    text = 'The user wants a layout. I think {"draft": 1} is wrong.\n</think>\n\n```json\n' + one + "\n```\n" + one + "\n"
++    lay = parse_layout_json(text, 1000, 1000)
++    assert [i.label for i in lay.items] == ["cup"]
++    assert lay.background == "kitchen"
++
++
++def test_parse_prefers_object_with_items():
++    text = '{"note": "x"}\n{"items": [{"label": "table", "kind": "surface", "shape": "plane", "box": [0, 500, 1000, 1000]}]}'
++    lay = parse_layout_json(text, 100, 100)
++    assert [i.label for i in lay.items] == ["table"]
+diff --git a/tests/test_shape_depth.py b/tests/test_shape_depth.py
+index 955ca28..c5f68a2 100644
+--- a/tests/test_shape_depth.py
++++ b/tests/test_shape_depth.py
+@@ -106,3 +106,14 @@ def test_far_field_keeps_pixels_and_has_tiny_parallax():
+     uv3, _ = project(far_xyz, K, w2c)
+     assert np.abs(uv3 - uv2).max() < 0.5
+     assert np.allclose(far_scales[:, 0] / 500.0, scales[:, 0] / xyz[:, 2])
++
++
++def test_plane_fit_many_points_does_not_build_n_by_n():
++    # 5070 Ti run: 188k table points made svd allocate an N x N matrix (263 GiB).
++    rng = np.random.default_rng(0)
++    n = 200_000
++    xy = rng.uniform(-1, 1, size=(n, 2))
++    pts = np.c_[xy[:, 0], np.full(n, 0.5), 2.0 + xy[:, 1]] + rng.normal(0, 1e-3, size=(n, 3))
++    nrm, d, inl = fit_plane_ransac(pts, thresh=0.01, iters=20)
++    assert abs(abs(nrm[1]) - 1.0) < 1e-3
++    assert inl.mean() > 0.99
+diff --git a/tests/test_vram.py b/tests/test_vram.py
+new file mode 100644
+index 0000000..86a688b
+--- /dev/null
++++ b/tests/test_vram.py
+@@ -0,0 +1,117 @@
++import pytest
++
++from demo_steps.vram import (
++    FLUX_WEIGHTS_GB,
++    GpuSlot,
++    MemoryLog,
++    PromptEmbedCache,
++    choose_flux_quant,
++    flux_activation_gb,
++    gguf_filename,
++)
++
++
++def test_activation_grows_with_canvas():
++    assert flux_activation_gb(768) < flux_activation_gb(1024)
++
++
++@pytest.mark.parametrize(
++    "free_gb,max_side,expect",
++    [
++        (40.0, 1024, ("bf16", "none")),  # big card keeps original weights
++        (14.5, 1024, ("Q8_0", "none")),  # 16 GB card after CUDA context
++        (7.2, 768, ("Q3_K_S", "none")),  # 8 GB laptop: Q4 + activations does not fit
++        (10.0, 768, ("Q5_K_S", "none")),
++        (9.0, 768, ("Q4_K_S", "none")),
++        (4.0, 768, ("Q4_K_S", "sequential")),  # nothing fits whole: stream layers from CPU
++    ],
++)
++def test_choose_flux_quant(free_gb, max_side, expect):
++    assert choose_flux_quant(free_gb, max_side) == expect
++
++
++def test_choose_flux_quant_respects_forced_choice():
++    assert choose_flux_quant(7.2, 768, forced="Q4_K_S") == ("Q4_K_S", "sequential")
++    assert choose_flux_quant(9.0, 768, forced="Q4_K_S") == ("Q4_K_S", "none")
++
++
++def test_gguf_names_match_hf_repo():
++    assert gguf_filename("Q4_K_S") == "flux1-fill-dev-Q4_K_S.gguf"
++    assert FLUX_WEIGHTS_GB["Q4_K_S"] == pytest.approx(6.81)
++
++
++class FakeModel:
++    def __init__(self, name, where):
++        self.name, self.where = name, where
++        where[name] = "cuda"
++
++    def unload(self):
++        self.where[self.name] = "cpu"
++
++
++def test_gpu_slot_holds_one_model():
++    where = {}
++    slot = GpuSlot()
++    a = slot.acquire("qwen", FakeModel("qwen", where))
++    b = slot.acquire("sam", FakeModel("sam", where))
++    assert where == {"qwen": "cpu", "sam": "cuda"}
++    assert slot.acquire("sam", b) is b  # same model: no reload
++    slot.release()
++    assert list(where.values()) == ["cpu", "cpu"]
++    assert [e for e in slot.events if e[0] == "unload"] == [("unload", "qwen"), ("unload", "sam")]
++    del a
++
++
++class FakeMem:
++    def __init__(self):
++        self.peak = 0.0
++
++    def reset_peak(self):
++        self.peak = 0.0
++
++    def peak_gb(self):
++        return self.peak
++
++    def free_gb(self):
++        return 7.0
++
++
++def test_memory_log_records_peak_per_step():
++    mem = FakeMem()
++    log = MemoryLog(mem)
++    with log.step("step2_qwen"):
++        mem.peak = 3.4
++    with log.step("step7_flux"):
++        mem.peak = 6.9
++    with log.step("step7_flux"):  # second seed: keep the max
++        mem.peak = 6.5
++    assert log.as_dict() == {"step2_qwen": 3.4, "step7_flux": 6.9}
++
++
++def test_memory_log_without_gpu_is_noop():
++    log = MemoryLog(None)
++    with log.step("x"):
++        pass
++    assert log.as_dict() == {}
++
++
++def test_memory_log_keeps_failed_step():
++    mem = FakeMem()
++    log = MemoryLog(mem)
++    with pytest.raises(RuntimeError):
++        with log.step("step7_flux"):
++            mem.peak = 7.9
++            raise RuntimeError("CUDA out of memory")
++    assert log.as_dict() == {"step7_flux": 7.9}
++    assert log.failed == "step7_flux"
++
++
++def test_prompt_cache_encodes_once():
++    calls = []
++    store = {}
++    cache = PromptEmbedCache(lambda p: calls.append(p) or ("emb", p), save_fn=store.__setitem__, load_fn=store.get)
++    assert cache.get("a sky") == ("emb", "a sky")
++    assert cache.get("a sky") == ("emb", "a sky")
++    cache2 = PromptEmbedCache(lambda p: calls.append(p) or ("emb2", p), save_fn=store.__setitem__, load_fn=store.get)
++    assert cache2.get("a sky") == ("emb", "a sky")  # from disk store, not re-encoded
++    assert calls == ["a sky"]
 -- 
 2.43.0
 

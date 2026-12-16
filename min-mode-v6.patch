@@ -1,0 +1,1064 @@
+From 526fd622e827f3977bd001aca8e019bb6355da66 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 20:25:56 +0000
+Subject: [PATCH] demo-8gb-min v6: generated seam background, streak removal,
+ three-variant comparison
+
+v5 laptop run: the cup ghost is gone, but at +-12 deg SHARP's own dotted streaks remain and the
+seam points show as blobs. James: replace the dotted streaks with the background we generate.
+
+A  seam_color=generated: LaMa on the photo with the objects (dilated) and the band masked; seam
+   points no larger than SHARP's neighbouring background splats (seam_scale_mult, seam_scale_match)
+B  streak_remove: SHARP Gaussians in the gap of a depth jump (or spanning it) that are hidden behind
+   opaque SHARP splats over their whole 0-deg footprint, and Gaussians whose footprint lies wholly
+   outside the frame; report streaks.n_* and streaks_removed.png. The seam and outpaint 0-deg gates
+   count only the Gaussians that stay.
+C  compare_variants: no_seam / A_only / A_B rendered next to SHARP in one video, per-variant
+   low alpha, 0-deg change and a streak proxy (Laplacian energy, holes) near edges and in the frame
+   strip, one summary line each. Final .ply is A_B.
+
+Tests: tiny EWA splat renderer shows the 0-deg image unchanged after removal and the streak gone
+at +-12 deg; output goes to outputs/teaser_cup_8gb_min6.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RUN_DEMO.md                    |   6 +-
+ demo_steps/cli.py              |  20 +-
+ demo_steps/core.py             |  85 +++++++-
+ demo_steps/coverage.py         |  44 +++++
+ demo_steps/layered_pipeline.py |  26 ++-
+ demo_steps/seam_fill.py        |  11 +-
+ demo_steps/streaks.py          | 140 +++++++++++++
+ run_unified_pipeline.py        |  34 +++-
+ scripts/min_summary.py         |  15 ++
+ scripts/run_min_cup.cmd        |   2 +-
+ tests/test_cli_preset.py       |   2 +-
+ tests/test_min_mode_v6.py      | 347 +++++++++++++++++++++++++++++++++
+ 12 files changed, 711 insertions(+), 21 deletions(-)
+ create mode 100644 demo_steps/streaks.py
+ create mode 100644 tests/test_min_mode_v6.py
+
+diff --git a/RUN_DEMO.md b/RUN_DEMO.md
+index 5044c18..8cb4150 100644
+--- a/RUN_DEMO.md
++++ b/RUN_DEMO.md
+@@ -116,6 +116,10 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb-min -
+   取色離深度斷層至少 6 px（`seam_ref_backoff_px`），並避開物件遮罩外擴 6 px（`seam_ref_mask_px`，SHARP 的深度斷層和顏色輪廓可能差 3–5 px）。
+   顏色從過濾前的原始細帶傳過去，所以 0° 過濾後留在物體內側的點也拿得到背景色；傳不到的點直接丟掉（`seam.n_unreached`），不再沿用原圖顏色。
+   `summary.txt` 的 `seam colour ref` 一行印 `ref_px`、`colour_ref_px`、`n_unreached`。
++- v6（`demo-8gb-min` 預設）：
++  - A：細帶顏色改用 LaMa 生成的背景（遮掉物件外擴 6 px 和細帶，`--seam-color generated`），細帶點大小不超過旁邊 SHARP 背景點（`--seam-scale-mult 1.0 --seam-scale-match`）。
++  - B：刪掉兩種會變點狀拉絲的 SHARP 點（`--streak-remove`）：深度斷層間隙裡、或沿深度拉長跨過間隙的點，只刪 0° 被前面不透明點完全擋住的；以及整個足跡都在畫框外的點。`layered_report.json` 的 `streaks` 記數量，`streaks_removed.png` 是位置。
++  - C：同一次跑出三個版本（`--compare-variants`）：`no_seam`（只補畫框外）、`A_only`、`A_B`。影片是 SHARP 加這三個並排；`coverage_gsplat.json` 的 `variants` 和 `summary.txt` 每個版本一行：±12° 低 alpha、0° 變動、深度斷層附近和畫框邊條的拉絲指標（`hf`＝灰階 Laplacian 平均，越低越平滑；`holes`＝alpha<0.5 的像素）。最終 .ply 是 `A_B`。
+ - 細帶占畫面超過 30%（`--seam-max-frac`，杯子照片斷層正確時是 21%）時，`layered_report.json` 的 `warnings` 會記一筆。
+ - 0° 不透出：細帶點只放在 SHARP 自己的點在前面累積不透明度 ≥ 0.998 的地方（`--seam-min-alpha`，含周圍 3 px），
+   `seam.zero_view_est` 是估計的 0° 受影響像素；`layer_A.border_soft_px` 是畫框邊 2 px 內 SHARP 半透明的像素
+@@ -126,7 +130,7 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb-min -
+   （`width_px`、`band_px`、`n_lifted`）、`coverage_gsplat.json` 的 `zero_view_diff`（0° 時和 SHARP 的差，應為 0）、`zero_view_diff.png`。
+ - 一鍵執行（筆電，Anaconda Prompt、`conda activate sharp`、cd 到 repo）：`scripts\run_min_cup.cmd`。
+   先設好 VS 2022 x64（依序試 Program Files 與 Program Files (x86) 下的 Community/Professional/Enterprise/BuildTools，找不到 `cl.exe` 就停）與 CUDA 12.6（找不到 `nvcc.exe` 就停）、`USE_HUB_KERNELS=NO`，
+-  再跑 pytest、複製 `outputs\teaser_cup_8gb_lama` 的場景快取、跑杯子到 `outputs\teaser_cup_8gb_min5`，
++  再跑 pytest、複製 `outputs\teaser_cup_8gb_lama` 的場景快取、跑杯子到 `outputs\teaser_cup_8gb_min6`，
+   最後只印精簡結果並存成 `summary.txt`。
+ - 限制：SHARP 輪廓半透明的地方不補點，所以 ±12° 時輪廓旁可能留幾個像素的細縫。細帶最寬 20 px，前後深度差很大（±12° 視差超過 20 px）的地方仍可能有細縫。
+ 
+diff --git a/demo_steps/cli.py b/demo_steps/cli.py
+index 852c700..06f27a9 100644
+--- a/demo_steps/cli.py
++++ b/demo_steps/cli.py
+@@ -42,8 +42,15 @@ _OPTS = [
+     click.option("--seam-jump-ratio", type=float, default=1.1, show_default=True, help="細帶：3x3 視窗內深度比超過此值才算斷層（斜面不算）"),
+     click.option("--seam-min-alpha", type=float, default=0.998, show_default=True, help="細帶：只在 SHARP 0° 累積不透明度 ≥ 此值處補點（0° 不透出）"),
+     click.option("--seam-max-frac", type=float, default=0.30, show_default=True, help="細帶占畫面比例超過此值時在 report 警告"),
+-    click.option("--seam-color", type=click.Choice(["background", "remover"]), default="background", show_default=True,
+-                 help="細帶顏色：background＝從背景側擴散（不用模型）；remover＝LaMa/FLUX 補細帶"),
++    click.option("--seam-color", type=click.Choice(["background", "generated", "remover"]), default="background", show_default=True,
++                 help="細帶顏色：background＝從背景側擴散（不用模型）；generated＝遮掉物件後 LaMa 生成的背景；remover＝LaMa/FLUX 補細帶"),
++    click.option("--seam-scale-mult", type=float, default=None, help="細帶點大小（px，1 sigma）；預設同 --gen-scale-mult"),
++    click.option("--seam-scale-match/--no-seam-scale-match", default=False, show_default=True,
++                 help="細帶點不大於旁邊 SHARP 背景點"),
++    click.option("--streak-remove/--no-streak-remove", default=False, show_default=True,
++                 help="刪掉移動後會變點狀拉絲的 SHARP 點（深度斷層間隙裡、或整顆在畫框外），0° 看得到的不刪"),
++    click.option("--compare-variants/--no-compare-variants", default=False, show_default=True,
++                 help="同一次跑出：只補畫框外 / +細帶 / +刪拉絲，三個版本並排比較"),
+     click.option("--outpaint-edge-guard/--no-outpaint-edge-guard", default=False, show_default=True,
+                  help="畫框外的點在 SHARP 邊緣半透明處縮小或略過，0° 不透出"),
+     click.option("--outpaint-depth-bias", type=float, default=0.0, show_default=True, help="畫框外生成點往後推的比例"),
+@@ -65,7 +72,7 @@ _OPTS = [
+ 
+ DEMO_KEYS = [
+     "bg_mode", "preset", "parse_mode", "vlm_model", "vlm_quant", "vlm_thinking", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
+-    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "seam_fill", "seam_jump_ratio", "seam_min_alpha", "seam_max_frac", "seam_color", "outpaint_edge_guard", "gen_scale_mult", "outpaint_smooth_px", "outpaint_depth_bias", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
++    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "seam_fill", "seam_jump_ratio", "seam_min_alpha", "seam_max_frac", "seam_color", "seam_scale_mult", "seam_scale_match", "streak_remove", "compare_variants", "outpaint_edge_guard", "gen_scale_mult", "outpaint_smooth_px", "outpaint_depth_bias", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
+     "flux_guidance", "prefill", "gen_color_fix", "depth_prior",
+ ]
+ 
+@@ -98,6 +105,10 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
+         seam_min_alpha=d.get("seam_min_alpha", 0.998),
+         seam_max_frac=d.get("seam_max_frac", 0.30),
+         seam_color=d.get("seam_color", "background"),
++        seam_scale_mult=d.get("seam_scale_mult"),
++        seam_scale_match=d.get("seam_scale_match", False),
++        streak_remove=d.get("streak_remove", False),
++        compare_variants=d.get("compare_variants", False),
+         outpaint_edge_guard=d.get("outpaint_edge_guard", False),
+         gen_scale_mult=d.get("gen_scale_mult", 0.6),
+         outpaint_smooth_px=d.get("outpaint_smooth_px", 0),
+@@ -135,7 +146,8 @@ PRESETS = {
+                          vlm_quant="4bit", vlm_thinking=False, flux_quant="auto", flux_max_side=768, offload_sharp=True,
+                          remove_with="lama", shape_depth=False, far_field=False, cut_rubber_sheet=False, back_layer=False,
+                          edge_band=False, seam_fill=True, gen_scale_mult=1.5, outpaint_smooth_px=7, outpaint_depth_bias=0.02,
+-                         outpaint_edge_guard=True, seam_color="background"),
++                         outpaint_edge_guard=True, seam_color="generated", seam_scale_mult=1.0, seam_scale_match=True,
++                         streak_remove=True, compare_variants=True),
+ }
+ 
+ 
+diff --git a/demo_steps/core.py b/demo_steps/core.py
+index 036551d..7d38dcf 100644
+--- a/demo_steps/core.py
++++ b/demo_steps/core.py
+@@ -20,6 +20,7 @@ from .layer_lift import extrapolate_canvas_depth, fill_back_depth, lift_pixels
+ from .reveal import back_layer_reveal, depth_edge_band, footprint_radius_px, outpaint_margins
+ from .rubber_sheet import cut_rubber_sheet, orbit_baseline
+ from .scene_parse import SceneLayout
++from .streaks import find_streaks
+ from .seam_fill import background_colour_fill, band_warning, box_mean, colour_check, colour_reference, front_alpha, grow_fill, outpaint_edge_guard, seam_band
+ from .shape_depth import (
+     choose_normal,
+@@ -86,6 +87,13 @@ class LayeredConfig:
+     seam_alpha_radius: int = 3  # ... over this neighbourhood (a 1.5x splat spills ~3 px)
+     seam_ref_backoff_px: int = 6  # take seam colours this far past the depth edge (depth and colour edges can be 3-5 px apart)
+     seam_ref_mask_px: int = 6  # ... and this far outside the parsed object masks (< 0: ignore the masks)
++    seam_scale_mult: float | None = None  # seam point size in px (sigma); None: gen_scale_mult
++    seam_scale_match: bool = False  # ... and never larger than the neighbouring SHARP background splats
++    seam_scale_floor: float = 0.5  # ... nor smaller than this (px), so the band has no pinholes
++    # v6: remove SHARP Gaussians that turn into dotted streaks off the source view (0 deg unchanged)
++    streak_remove: bool = False
++    streak_gap_rel: float = 0.03
++    compare_variants: bool = False  # pipeline renders no seam / A (generated seam) / A+B (streaks removed)
+     outpaint_edge_guard: bool = False  # shrink/drop margin splats that would show through soft SHARP edges at 0 deg
+     outpaint_depth_bias: float = 0.0
+     outpaint_smooth_px: int = 0  # box-smooth the outpaint depth (inverse depth) so the margin does not crack
+@@ -113,6 +121,8 @@ class LayeredResult:
+     tags: np.ndarray
+     report: dict
+     images: dict = field(default_factory=dict)  # debug images / masks
++    keep: np.ndarray | None = None  # False: SHARP Gaussians removed as streaks (kept in `scene` for the variants)
++    groups: np.ndarray | None = None  # 0 SHARP, 1 seam, 2 outpaint, 3 other generated
+ 
+ 
+ def _pixel_map(xyz: np.ndarray, K: np.ndarray, width: int, height: int) -> np.ndarray:
+@@ -315,6 +325,10 @@ def run_layered_core(
+         edge = edge[np.isfinite(edge)]
+         margins = outpaint_margins(K, W, H, poses, float(np.percentile(edge, cfg.outpaint_depth_pct)), pad=cfg.outpaint_pad)
+     seam = np.zeros((H, W), dtype=bool)
++    drop = np.zeros(len(scene.means), bool)
++    if cfg.streak_remove and not cfg.seam_fill:  # no depth edges without the seam band: off-frame splats only
++        drop, rep["streaks"] = find_streaks(scene.means, scene.scales, scene.quats, scene.opacities, K, W, H, tags == TAG_G0,
++                                            min_alpha=cfg.seam_min_alpha)
+     if cfg.seam_fill:
+         seam, seam_bg, seam_w, seam_info = seam_band(
+             depth_full, scene.f_px, orbit_baseline(np.asarray(pivot), cfg.orbit_deg), min_shift_px=cfg.min_shift_px,
+@@ -331,13 +345,18 @@ def run_layered_core(
+             rep["warnings"].append(warn)
+             LOGGER.warning(warn)
+         images["seam_band_raw"] = seam.copy()
++        if cfg.streak_remove:
++            drop, rep["streaks"] = find_streaks(
++                scene.means, scene.scales, scene.quats, scene.opacities, K, W, H, tags == TAG_G0,
++                near=seam_info["near"], far=seam_info["far"], gap_rel=cfg.streak_gap_rel, min_alpha=cfg.seam_min_alpha,
++            )
+         est = dict(leak_px=0, max_leak_u8=0.0)
+         if seam.any():
+             # keep seam points only where SHARP's own splats in front of them are opaque at 0 deg
+             r = cfg.seam_alpha_radius
+             around = dilate(seam, r)
+             lim = grow_fill(seam_bg, seam, around, steps=r + 1)
+-            alpha = front_alpha(scene.means, scene.opacities, K, W, H, lim)
++            alpha = front_alpha(scene.means[~drop], scene.opacities[~drop], K, W, H, lim)  # without the removed streaks
+             a_min, _ = local_min_max(np.where(around & np.isfinite(lim), alpha, np.inf), r)
+             seam &= a_min >= cfg.seam_min_alpha
+             leak = np.where(seam, (1.0 - np.clip(a_min, 0.0, 1.0)) * 0.95 * 255.0, 0.0)  # lift opacity 0.95
+@@ -355,6 +374,7 @@ def run_layered_core(
+     edges = "; ".join(f"{k}: {v}" for k, v in layout.edges.items() if v)
+     prompt_a = prompt + (f". Beyond the frame: {edges}" if edges else "")
+     n_before = len(scene.means)
++    alive = ~drop
+     b_by = remover if remover is not None else completer
+     if completer is not None:
+         need_b = (revealed.any() or (seam.any() and cfg.seam_color != "background")) and remover is None
+@@ -371,14 +391,24 @@ def run_layered_core(
+         gb = lift_pixels(img_b, back_depth, lift_b, K, scale_mult=cfg.gen_scale_mult)
+         keep = dedup_fn(scene.means, gb["means"], min_dist) if cfg.dedup_generated else np.ones(len(gb["means"]), bool)
+         tags = _append(scene, tags, _subset(gb, keep), TAG_GENERATED)
++        rep.setdefault("_groups", []).append((3, int(keep.sum())))
+         rep["layer_B"] = dict(info_b, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()))
+-    if seam.any() and (cfg.seam_color == "background" or b_by is not None):
++    if seam.any() and (cfg.seam_color in ("background", "generated") or b_by is not None):
+         cref = seam_info["ref"]
+-        if cfg.seam_color == "background":
++        if cfg.seam_color in ("background", "generated"):
+             cref = colour_reference(
+                 seam_info["ref"], seam_info["edges"], obj_raw if cfg.seam_ref_mask_px >= 0 else None,
+                 cfg.seam_ref_backoff_px, max(cfg.seam_ref_mask_px, 0),
+             )
++        if cfg.seam_color == "generated" and remover is not None:
++            # a generated background: LaMa with the objects (and the band) masked, so it never paints them back
++            mask_g = dilate(images["seam_band_raw"], 2)
++            if obj_raw.any() and cfg.seam_ref_mask_px >= 0:
++                mask_g |= dilate(obj_raw, max(cfg.seam_ref_mask_px, 0))
++            img_s, info_s = remover.complete(rgb_u8, mask_g, prompt)
++            info_s = dict(info_s, coloured_from="generated", generated_mask_px=int(mask_g.sum()), colour_ref_px=int(cref.sum()))
++            images["seam_generated_mask"] = mask_g
++        elif cfg.seam_color in ("background", "generated"):
+             gap = cfg.seam_ref_backoff_px + max(cfg.seam_ref_mask_px, 0) + 4 + seam_w  # as far as the reference reaches
+             # spread through the raw band (before the 0-deg alpha filter) and the gap left by backoff / masks
+             img_s, coloured = background_colour_fill(
+@@ -396,9 +426,19 @@ def run_layered_core(
+             rgb_u8, img_s, seam, cref, seam_w + cfg.seam_ref_backoff_px + max(cfg.seam_ref_mask_px, 0)
+         )
+         images["inpaint_seam"] = img_s
+-        gs = lift_pixels(img_s, seam_bg, seam, K, scale_mult=cfg.gen_scale_mult)
++        mult = cfg.gen_scale_mult if cfg.seam_scale_mult is None else cfg.seam_scale_mult
++        gs = lift_pixels(img_s, seam_bg, seam, K, scale_mult=1.0)
++        if cfg.seam_scale_match:  # no bigger than SHARP's own background splats next to the band
++            nb = _neighbour_sigma_px(scene, alive[:n_before], seam_info["ref"], seam, K, W, H, steps=3 * seam_w + 2)
++            uv_s = gs["uv"].astype(np.int64)
++            m_px = np.clip(np.nan_to_num(nb[uv_s[:, 1], uv_s[:, 0]], nan=mult), cfg.seam_scale_floor, max(mult, cfg.seam_scale_floor))
++            rep["seam"]["scale_px"] = dict(median=round(float(np.median(m_px)), 3), max=round(float(m_px.max()), 3)) if len(m_px) else None
++        else:
++            m_px = np.full(len(gs["means"]), mult)
++        gs["scales"] = gs["scales"] * m_px[:, None]
+         keep = dedup_fn(scene.means, gs["means"], min_dist) if cfg.dedup_generated else np.ones(len(gs["means"]), bool)
+         tags = _append(scene, tags, _subset(gs, keep), TAG_GENERATED)
++        rep.setdefault("_groups", []).append((1, int(keep.sum())))
+         rep["seam"].update(info_s, n_lifted=int(keep.sum()))
+     if completer is not None and any(margins.values()):
+         canvas, cmask = make_outpaint_canvas(rgb_u8, margins)
+@@ -415,7 +455,7 @@ def run_layered_core(
+         if cfg.outpaint_depth_bias > 0:  # generated margin sits just behind SHARP's edge, never on top of it
+             cdepth = np.where(cmask, cdepth * (1.0 + cfg.outpaint_depth_bias), cdepth)
+         ga = lift_pixels(img_a, cdepth, cmask, Kc, scale_mult=cfg.gen_scale_mult)
+-        a0 = front_alpha(scene.means[:n_before], scene.opacities[:n_before], K, W, H, np.full((H, W), np.inf))
++        a0 = front_alpha(scene.means[:n_before][alive], scene.opacities[:n_before][alive], K, W, H, np.full((H, W), np.inf))
+         uv_f = ga["uv"] - np.array([margins["left"], margins["top"]], dtype=np.float64)
+         g_keep, g_scales, est_a = outpaint_edge_guard(
+             uv_f, ga["scales"], ga["means"][:, 2], float(K[0, 0]), a0, cfg.seam_min_alpha, guard=cfg.outpaint_edge_guard
+@@ -426,6 +466,7 @@ def run_layered_core(
+         ga = _subset(ga, keep)
+         tag_a = np.where((far_depth is not None) & (ga["means"][:, 2] >= 0.9 * (far_depth or np.inf)), TAG_FAR_FIELD, TAG_GENERATED)
+         tags = _append(scene, tags, ga, tag_a)
++        rep.setdefault("_groups", []).append((2, len(ga["means"])))
+         rep["layer_A"] = dict(info_a, n_lifted=int(keep.sum()), canvas_hw=list(canvas.shape[:2]))
+         rep["layer_A"]["zero_view_est"] = est_a
+         ring = np.ones((H, W), bool)
+@@ -441,4 +482,36 @@ def run_layered_core(
+             images[f"holes_yaw{name}"] = ~np.isfinite(d)
+             rep["holes_px"][name] = int((~np.isfinite(d)).sum())
+     rep["seconds"] = round(time.time() - t0, 2)
+-    return LayeredResult(scene=scene, tags=tags, report=rep, images=images)
++    groups = np.zeros(len(scene.means), np.int8)
++    at = n_before
++    for gid, n in rep.pop("_groups", []):
++        groups[at : at + n] = gid
++        at += n
++    keep_all = np.ones(len(scene.means), bool)
++    keep_all[:n_before] = alive
++    if cfg.streak_remove:
++        images["streaks_removed"] = _pixel_map(scene.means[:n_before][~alive], K, W, H)
++    return LayeredResult(scene=scene, tags=tags, report=rep, images=images, keep=keep_all, groups=groups)
++
++
++def variant_keep(groups: np.ndarray, keep: np.ndarray) -> dict:
++    """Which Gaussians each comparison variant renders: outpaint only, + generated seam, + streak removal."""
++    return {"no_seam": groups != 1, "A_only": np.ones(len(groups), bool), "A_B": np.asarray(keep, bool).copy()}
++
++
++def _neighbour_sigma_px(scene: SceneArrays, alive: np.ndarray, ref: np.ndarray, band: np.ndarray, K, W: int, H: int, steps: int) -> np.ndarray:
++    """1-sigma footprint (px) of SHARP's own splats on the far side of each edge, spread into the band."""
++    n0 = len(alive)
++    m, s, q = scene.means[:n0][alive], scene.scales[:n0][alive], scene.quats[:n0][alive]
++    uv, z = project(m, K)
++    u, v = np.round(uv[:, 0]).astype(np.int64), np.round(uv[:, 1]).astype(np.int64)
++    ok = (z > 1e-6) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
++    ok[ok] &= ref[v[ok], u[ok]]
++    sig = float(K[0, 0]) * s[ok].max(axis=1) / z[ok]  # same on-axis measure as the seam points' own size
++    tot = np.zeros(H * W)
++    cnt = np.zeros(H * W)
++    np.add.at(tot, v[ok] * W + u[ok], sig)
++    np.add.at(cnt, v[ok] * W + u[ok], 1.0)
++    has = (cnt > 0).reshape(H, W)
++    mean = np.where(has, tot.reshape(H, W) / np.maximum(cnt.reshape(H, W), 1), 0.0)
++    return grow_fill(mean, has, band & ~has, steps)
+diff --git a/demo_steps/coverage.py b/demo_steps/coverage.py
+index 11faff6..2229593 100644
+--- a/demo_steps/coverage.py
++++ b/demo_steps/coverage.py
+@@ -50,3 +50,47 @@ def zero_view_regions(img_sharp, img_ours, seam_mask=None, border_px: int = 4, s
+         changed_px_seam=int((changed & seam).sum()),
+         changed_px_other=int((changed & ~border & ~seam).sum()),
+     )
++
++
++def band_metrics(rgb_u8: np.ndarray, alpha: np.ndarray, region: np.ndarray, thresh: float = 0.5) -> dict:
++    """Streak proxy without ground truth, inside `region` of a rendered view.
++
++    low_alpha: px with alpha < thresh (holes). hf: mean |4-neighbour Laplacian| of the grey image
++    (0-255): dotted streaks raise it, a smooth generated background lowers it.
++    """
++    g = np.asarray(rgb_u8, dtype=np.float64).mean(axis=-1)
++    p = np.pad(g, 1, mode="edge")
++    lap = np.abs(4 * g - p[:-2, 1:-1] - p[2:, 1:-1] - p[1:-1, :-2] - p[1:-1, 2:])
++    r = np.asarray(region, bool)
++    if not r.any():
++        return dict(low_alpha=0, hf=0.0)
++    return dict(low_alpha=int((np.asarray(alpha)[r] < thresh).sum()), hf=round(float(lap[r].mean()), 2))
++
++
++def variant_metrics(methods: dict, render, edges: np.ndarray | None, width_px: int, margins: dict, deg: float, height: int, width: int) -> dict:
++    """Per variant (the first is the reference, SHARP): low alpha at +-deg, 0-deg change against the
++    reference, and band_metrics near the depth edges (edges dilated by 2 x band width, frame strip
++    excluded) and in the frame-border strip (widest outpaint margin + 8 px, at most 120). render(g, yaw) -> (rgb_u8, alpha)."""
++    from .geometry import dilate
++
++    edge_region = dilate(edges, 2 * max(int(width_px), 1)) if edges is not None and edges.any() else np.zeros((height, width), bool)
++    b = min(max([int(v) for v in margins.values()] + [0]) + 8, 120)
++    border = np.zeros((height, width), bool)
++    border[:, :b] = True
++    border[:, -b:] = True
++    border[:b, :] = True
++    border[-b:, :] = True
++    ref0, res = None, {}
++    for name, g in methods.items():
++        rgb0, _ = render(g, 0.0)
++        ref0 = rgb0 if ref0 is None else ref0
++        zv = zero_view_diff(ref0, rgb0)
++        row = dict(low_alpha={}, zero_view=dict(changed_px=zv["changed_px"], max_abs=zv["max_abs"]), edge={}, border={})
++        for yaw in (-deg, deg):
++            k = f"{yaw:+.0f}"
++            rgb, a = render(g, yaw)
++            row["low_alpha"][k] = int((np.asarray(a) < 0.5).sum())
++            row["edge"][k] = band_metrics(rgb, a, edge_region & ~border)
++            row["border"][k] = band_metrics(rgb, a, border)
++        res[name] = row
++    return res
+diff --git a/demo_steps/layered_pipeline.py b/demo_steps/layered_pipeline.py
+index a7c851a..3e63d17 100644
+--- a/demo_steps/layered_pipeline.py
++++ b/demo_steps/layered_pipeline.py
+@@ -106,8 +106,13 @@ def run_layered_completion(
+     object_mask_np: np.ndarray | None = None,
+     pivot_override: torch.Tensor | None = None,
+     reparse: bool = False,
++    variants_out: dict | None = None,
+ ):
+-    """Returns (g_final, tags (torch long), pivot (torch), report)."""
++    """Returns (g_final, tags (torch long), pivot (torch), report).
++
++    With cfg.compare_variants and a dict as variants_out, also fills it with the comparison variants
++    (name -> Gaussians3D): no_seam, A_only, A_B. g_final is A_B (streaks removed when cfg.streak_remove).
++    """
+     from run_multiview_pipeline import _estimate_scene_pivot
+     from cvpdl_utils import deduplicate_points
+ 
+@@ -218,8 +223,23 @@ def run_layered_completion(
+         g_final = concat_gaussians(g_in, m, s_, q, c, o)
+     else:
+         g_final = _from_arrays(g_in, res.scene, meta.color_space, device)
++    tags_out = res.tags
++    removes = res.keep is not None and not res.keep.all()
++    wants_variants = cfg.compare_variants and variants_out is not None and res.groups is not None
++    if removes or wants_variants:
++        from cvpdl_utils import subset_gs
++
++        from .core import variant_keep
++
++        g_all = g_final
++        if wants_variants:
++            for name, k in variant_keep(res.groups, res.keep).items():
++                variants_out[name] = subset_gs(g_all, torch.from_numpy(k).to(device))
++        if removes:  # A+B: SHARP's streak Gaussians removed
++            g_final = subset_gs(g_all, torch.from_numpy(res.keep).to(device))
++            tags_out = res.tags[res.keep]
+     report = dict(res.report, layout=json.loads(layout_to_json(layout)), seconds_total=round(time.time() - t0, 2))
+     report["vram"] = dict(peak_gb=memlog.as_dict(), flux=flux.choice, gpu_events=slot.events)
+-    report["tag_counts"] = {int(k): int(v) for k, v in zip(*np.unique(res.tags, return_counts=True))}
++    report["tag_counts"] = {int(k): int(v) for k, v in zip(*np.unique(tags_out, return_counts=True))}
+     (output_dir / "layered_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False, default=float), encoding="utf-8")
+-    return g_final, torch.from_numpy(res.tags).to(device), pivot, report
++    return g_final, torch.from_numpy(tags_out).to(device), pivot, report
+diff --git a/demo_steps/seam_fill.py b/demo_steps/seam_fill.py
+index efeca3b..01d0d73 100644
+--- a/demo_steps/seam_fill.py
++++ b/demo_steps/seam_fill.py
+@@ -166,7 +166,8 @@ def seam_band(
+     disc = depth_jumps(dm, f_px, baseline, min_shift_px, jump_radius, jump_ratio, curv_ratio)
+     if not disc.any():
+         out = (np.zeros(shape, bool), np.full(shape, np.nan), 0)
+-        return out + (dict(edges=disc, ref=np.zeros(shape, bool)),) if return_info else out
++        empty = np.full(shape, np.nan)
++        return out + (dict(edges=disc, ref=np.zeros(shape, bool), near=empty, far=empty.copy()),) if return_info else out
+     lo, hi = local_min_max(dm, jump_radius)
+     with np.errstate(invalid="ignore", divide="ignore"):
+         shift = np.where(disc, parallax_px(lo, hi, f_px, baseline), 0.0)
+@@ -186,7 +187,13 @@ def seam_band(
+     bg = box_mean(bg, band & np.isfinite(bg), smooth_px) if smooth_px > 0 else bg
+     band &= np.isfinite(bg)
+     bg = np.where(band, bg * (1.0 + depth_bias), np.nan)
+-    return (band, bg, width, dict(edges=disc, ref=ref)) if return_info else (band, bg, width)
++    if not return_info:
++        return band, bg, width
++    steps = width + int(ref_extra_px) + 1
++    with np.errstate(invalid="ignore"):  # each edge's near and far surface depth, spread over its zone
++        near = grow_fill(np.where(disc, lo, 0.0), disc & np.isfinite(lo), zone_ref, steps)
++        far = grow_fill(np.where(disc, hi, 0.0), disc & np.isfinite(hi), zone_ref, steps)
++    return band, bg, width, dict(edges=disc, ref=ref, near=near, far=far)
+ 
+ 
+ def colour_reference(ref: np.ndarray, edges: np.ndarray, object_mask: np.ndarray | None, backoff_px: int, mask_px: int) -> np.ndarray:
+diff --git a/demo_steps/streaks.py b/demo_steps/streaks.py
+new file mode 100644
+index 0000000..4bd7c87
+--- /dev/null
++++ b/demo_steps/streaks.py
+@@ -0,0 +1,140 @@
++"""SHARP Gaussians that turn into dotted streaks when the camera moves (v6, laptop v5 run).
++
++Two kinds, both removed only where the 0-deg view cannot change:
++- edge streaks: Gaussians at a depth jump whose centre sits in the gap between the near and far
++  surface, or whose depth extent spans the gap. They stay hidden behind the near surface at 0 deg
++  and show up as dotted lines once the camera moves. Removed only where SHARP's other Gaussians in
++  front of them are opaque at 0 deg (the same gate as the seam points).
++- off-frame splats: Gaussians whose whole 2D footprint lies outside the source image. They cannot
++  show at 0 deg and draw sparse dots over the outpainted margin at +-12 deg.
++"""
++
++from __future__ import annotations
++
++import numpy as np
++
++from .geometry import local_min_max, project
++from .seam_fill import front_alpha, grow_fill
++
++GSPLAT_AA = 0.3  # px^2 that gsplat adds to every projected covariance
++
++
++def quat_to_rot(q: np.ndarray) -> np.ndarray:
++    """(N,4) wxyz quaternions -> (N,3,3) rotation matrices (normalised first)."""
++    q = np.asarray(q, dtype=np.float64)
++    q = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
++    w, x, y, z = q.T
++    return np.stack(
++        [
++            np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], -1),
++            np.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], -1),
++            np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1),
++        ],
++        axis=1,
++    )
++
++
++def covariance(scales: np.ndarray, quats: np.ndarray) -> np.ndarray:
++    R = quat_to_rot(quats)
++    return np.einsum("nij,nj,nkj->nik", R, np.asarray(scales, dtype=np.float64) ** 2, R)
++
++
++def projected_sigma_px(means: np.ndarray, scales: np.ndarray, quats: np.ndarray, f_px: float, aa: float = 0.0) -> np.ndarray:
++    """Largest 1-sigma radius of each Gaussian's 2D footprint in the source view (EWA projection)."""
++    m = np.asarray(means, dtype=np.float64)
++    z = np.maximum(m[:, 2], 1e-6)
++    cov = covariance(scales, quats)
++    j0 = np.stack([f_px / z, np.zeros_like(z), -f_px * m[:, 0] / z**2], 1)
++    j1 = np.stack([np.zeros_like(z), f_px / z, -f_px * m[:, 1] / z**2], 1)
++    c00 = np.einsum("ni,nij,nj->n", j0, cov, j0) + aa
++    c11 = np.einsum("ni,nij,nj->n", j1, cov, j1) + aa
++    c01 = np.einsum("ni,nij,nj->n", j0, cov, j1)
++    lam = 0.5 * (c00 + c11) + np.sqrt(0.25 * (c00 - c11) ** 2 + c01**2)
++    return np.sqrt(np.maximum(lam, 0.0))
++
++
++def depth_extent(scales: np.ndarray, quats: np.ndarray) -> np.ndarray:
++    """3-sigma half extent of each Gaussian along the camera z axis."""
++    return 3.0 * np.sqrt(np.maximum(covariance(scales, quats)[:, 2, 2], 0.0))
++
++
++def offframe(means, scales, quats, K, width: int, height: int) -> np.ndarray:
++    """Gaussians in front of the camera whose 3-sigma footprint (with gsplat's AA) misses the image."""
++    uv, z = project(means, K)
++    r = 3.0 * projected_sigma_px(means, scales, quats, float(K[0, 0]), aa=GSPLAT_AA)
++    u, v = uv[:, 0], uv[:, 1]
++    out = (u + r < -0.5) | (u - r > width - 0.5) | (v + r < -0.5) | (v - r > height - 0.5)
++    return (z > 1e-6) & out
++
++
++def straddles(means, scales, quats, K, width: int, height: int, near: np.ndarray, far: np.ndarray, gap_rel: float = 0.03) -> np.ndarray:
++    """Gaussians at a depth jump that sit in the gap between the near and far surface or span it."""
++    uv, z = project(means, K)
++    u = np.round(uv[:, 0]).astype(np.int64)
++    v = np.round(uv[:, 1]).astype(np.int64)
++    inside = (z > 1e-6) & (u >= 0) & (u < width) & (v >= 0) & (v < height)
++    n = np.full(len(z), np.nan)
++    f = np.full(len(z), np.nan)
++    n[inside], f[inside] = near[v[inside], u[inside]], far[v[inside], u[inside]]
++    with np.errstate(invalid="ignore"):
++        ok = inside & np.isfinite(n) & np.isfinite(f) & (f > n * (1.0 + 2.0 * gap_rel))
++        lo, hi = n * (1.0 + gap_rel), f * (1.0 - gap_rel)
++        ext = depth_extent(scales, quats)
++        in_gap = (z > lo) & (z < hi)
++        spans = (z - ext < lo) & (z + ext > hi)
++    return ok & (in_gap | spans)
++
++
++def hidden_at_zero(means, scales, quats, opacities, K, width: int, height: int, cand: np.ndarray, min_alpha: float, max_radius: int = 6):
++    """Which candidates sit behind opaque non-candidate Gaussians over their whole 0-deg footprint.
++
++    Alpha in front of each candidate counts only non-candidates (all candidates may go) and only
++    centre splats (underestimates alpha, so it errs towards keeping a Gaussian).
++    """
++    idx = np.flatnonzero(cand)
++    ok = np.zeros(len(means), bool)
++    if not len(idx):
++        return ok
++    uv, z = project(means[idx], K)
++    u = np.round(uv[:, 0]).astype(np.int64)
++    v = np.round(uv[:, 1]).astype(np.int64)
++    inside = (z > 1e-6) & (u >= 0) & (u < width) & (v >= 0) & (v < height)
++    r = np.ceil(3.0 * projected_sigma_px(means[idx], scales[idx], quats[idx], float(K[0, 0]), aa=GSPLAT_AA)).astype(np.int64)
++    inside &= r <= max_radius
++    if not inside.any():
++        return ok
++    zmin = np.full(height * width, np.inf)
++    np.minimum.at(zmin, v[inside] * width + u[inside], z[inside] * (1.0 - 1e-3))
++    zmin = zmin.reshape(height, width)
++    has = np.isfinite(zmin)
++    from .geometry import dilate
++
++    around = dilate(has, max_radius)
++    lim = grow_fill(np.where(has, zmin, 0.0), has, around, steps=max_radius + 1)
++    keep = ~cand
++    alpha = front_alpha(means[keep], opacities[keep], K, width, height, lim)
++    masked = np.where(np.isfinite(lim), alpha, np.inf)
++    for rad in np.unique(r[inside]):
++        a_min, _ = local_min_max(masked, max(int(rad), 1))
++        sel = inside & (r == rad)
++        ok[idx[sel]] = a_min[v[sel], u[sel]] >= min_alpha
++    return ok
++
++
++def find_streaks(means, scales, quats, opacities, K, width, height, eligible, near=None, far=None, gap_rel=0.03, min_alpha=0.998,
++                 max_radius=6, off_frame=True):
++    """Returns (remove mask, report). eligible: SHARP's own Gaussians."""
++    eligible = np.asarray(eligible, bool)
++    rep = dict(n_edge_candidates=0, n_edge_removed=0, n_edge_blocked_0deg=0, n_offframe_removed=0)
++    remove = np.zeros(len(means), bool)
++    if off_frame:
++        off = eligible & offframe(means, scales, quats, K, width, height)
++        remove |= off
++        rep["n_offframe_removed"] = int(off.sum())
++    if near is not None and far is not None:
++        cand = eligible & ~remove & straddles(means, scales, quats, K, width, height, near, far, gap_rel)
++        hid = hidden_at_zero(means, scales, quats, opacities, K, width, height, cand, min_alpha, max_radius)
++        remove |= cand & hid
++        rep.update(n_edge_candidates=int(cand.sum()), n_edge_removed=int((cand & hid).sum()), n_edge_blocked_0deg=int((cand & ~hid).sum()))
++    rep["n_removed"] = int(remove.sum())
++    return remove, rep
+diff --git a/run_unified_pipeline.py b/run_unified_pipeline.py
+index 79b51b0..d0f8cf0 100644
+--- a/run_unified_pipeline.py
++++ b/run_unified_pipeline.py
+@@ -45,7 +45,7 @@ LOGGER = logging.getLogger(__name__)
+ 
+ 
+ @torch.no_grad()
+-def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: dict, out_dir: Path) -> dict:
++def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: dict, out_dir: Path, variants: dict | None = None) -> dict:
+     """gsplat alpha at the two ends of the planned path (black = nothing rendered).
+ 
+     The z-buffer hole maps in layered_report miss thin or sparse coverage that gsplat shows as streaks.
+@@ -91,6 +91,10 @@ def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: d
+         diff = np.abs(zero_view[names[0]].astype(np.int16) - zero_view[names[1]].astype(np.int16)).max(axis=-1)
+         cv2.imwrite(str(out_dir / "zero_view_diff.png"), np.clip(diff * 10, 0, 255).astype(np.uint8))
+         LOGGER.info("0° 與 SHARP 的差異：%s", result["zero_view_diff"])
++    if variants:
++        result["variants"] = _variant_metrics(
++            {"SHARP": methods[names[0]], **variants}, renderer, intr, w, h, piv, grav, deg, layered_report, out_dir, device
++        )
+     (out_dir / "coverage_gsplat.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+     LOGGER.info(
+         "gsplat 覆蓋率（alpha<0.5 的像素）：%s",
+@@ -98,6 +102,24 @@ def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: d
+     )
+     return result
+ 
++@torch.no_grad()
++def _variant_metrics(methods: dict, renderer, intr, w: int, h: int, piv, grav, deg: float, layered_report: dict, out_dir: Path, device) -> dict:
++    """gsplat renders for demo_steps.coverage.variant_metrics (numpy, tested on CPU)."""
++    from demo_steps.camera_path import video_w2c
++    from demo_steps.coverage import variant_metrics
++
++    def render(g, yaw):
++        w2c = torch.as_tensor(video_w2c(piv, grav, yaw), dtype=torch.float32, device=device)
++        out = renderer(g, extrinsics=w2c[None], intrinsics=intr[None], image_width=w, image_height=h)
++        rgb = (out.color[0].permute(1, 2, 0).clamp(0, 1) * 255.0).byte().cpu().numpy()
++        return rgb, out.alpha[0].squeeze().float().cpu().numpy()
++
++    edges_png = out_dir / "seam_edges.png"
++    edges = cv2.imread(str(edges_png), cv2.IMREAD_GRAYSCALE) > 127 if edges_png.exists() else None
++    return variant_metrics(methods, render, edges, int((layered_report.get("seam") or {}).get("width_px") or 10),
++                           layered_report.get("margins") or {}, deg, h, w)
++
++
+ @dataclass
+ class UnifiedPipelineResult:
+     g0: Gaussians3D
+@@ -199,6 +221,7 @@ def run_unified_pipeline(
+     bg_report = None
+     layered_report = None
+     g_final = g_stage1
++    variants: dict = {}  # minimal mode: no_seam / A_only / A_B, rendered side by side
+ 
+     if enable_bg and bg_mode == "layered":
+         LOGGER.info("========== [Stage 2 layered] SHARP_DEMO steps 2-8 (parse, shape depth, ±%.0f° path, rubber sheet, reveal, FLUX canvas, back-layer lift) ==========",
+@@ -219,6 +242,7 @@ def run_unified_pipeline(
+             object_mask_np=active_obj_mask,
+             pivot_override=pivot_override,
+             reparse=reparse,
++            variants_out=variants,
+         )
+         if (model_cfg or DemoModelConfig()).offload_sharp and sharp_net is not None:
+             sharp_net.to(g0.mean_vectors.device)  # back for the next image (eval loops over scenes)
+@@ -296,6 +320,10 @@ def run_unified_pipeline(
+             methods_vid[label] = g_final
+             order.append(label)
+         w2c_fn = None
++        if variants:  # one video: SHARP and the three variants
++            labels = {"no_seam": "no seam (outpaint only)", "A_only": "A: generated seam", "A_B": "A+B: streaks removed"}
++            methods_vid = {"SHARP": g0, **{labels.get(k, k): g for k, g in variants.items()}}
++            order = list(methods_vid)
+         if layered_report is not None:
+             # diagnostic panel: only the generated points (tag 3), and the same gravity-axis path
+             # that step 6 planned the reveal for (make_orbit_w2c turns about the camera y axis)
+@@ -304,7 +332,7 @@ def run_unified_pipeline(
+             from demo_steps.camera_path import video_w2c
+ 
+             gen = (_tags == TAG_GENERATED).to(g_final.mean_vectors.device)
+-            if bool(gen.any()):
++            if bool(gen.any()) and not variants:
+                 methods_vid["filled only (tag 3)"] = subset_gs(g_final, gen)
+                 order.append("filled only (tag 3)")
+             piv_np = pivot.detach().cpu().numpy().astype(np.float64)
+@@ -327,7 +355,7 @@ def run_unified_pipeline(
+     coverage = None
+     if layered_report is not None:
+         coverage = _gsplat_coverage(
+-            {"SHARP": g0, "ours": g_final}, meta, pivot, layered_report, output_dir / "stage2_layered"
++            {"SHARP": g0, "ours": g_final}, meta, pivot, layered_report, output_dir / "stage2_layered", variants=variants or None
+         )
+ 
+     timings["total"] = round(time.time() - t_all, 2)
+diff --git a/scripts/min_summary.py b/scripts/min_summary.py
+index 1d3422e..2bfbf50 100644
+--- a/scripts/min_summary.py
++++ b/scripts/min_summary.py
+@@ -54,6 +54,21 @@ def build_summary(out: Path, pytest_rc: int, run_rc: int | None, pytest_log: Pat
+                      f"d_to_bg={cc.get('d_to_bg')}, d_to_fg={cc.get('d_to_fg')} (small d_to_bg, large d_to_fg = no ghost)")
+         lines.append(f"seam colour ref: ref_px={seam.get('ref_px')}, colour_ref_px={seam.get('colour_ref_px')}, "
+                      f"n_unreached={seam.get('n_unreached')} (unreached band pixels are dropped)")
++    stk = rep.get("streaks")
++    if stk:
++        lines.append(f"streaks: edge_candidates={stk.get('n_edge_candidates')}, edge_removed={stk.get('n_edge_removed')}, "
++                     f"blocked_0deg={stk.get('n_edge_blocked_0deg')}, offframe_removed={stk.get('n_offframe_removed')}")
++    for name, v in (cov.get("variants") or {}).items():
++        la_ = v.get("low_alpha", {})
++        zv_ = v.get("zero_view") or {}
++        e, b = v.get("edge", {}), v.get("border", {})
++
++        def _f(d, k):
++            return "/".join(str(d.get(y, {}).get(k)) for y in ("-12", "+12"))
++
++        lines.append(f"variant {name}: low_alpha -12/+12={la_.get('-12')}/{la_.get('+12')}, "
++                     f"0deg changed/max={zv_.get('changed_px')}/{zv_.get('max_abs')}, "
++                     f"edge hf={_f(e, 'hf')} holes={_f(e, 'low_alpha')}, border hf={_f(b, 'hf')} holes={_f(b, 'low_alpha')}")
+     la = rep.get("layer_A")
+     if la:
+         lines.append(f"layer_A: n_lifted={la.get('n_lifted')}, border_soft_px={la.get('border_soft_px')}, "
+diff --git a/scripts/run_min_cup.cmd b/scripts/run_min_cup.cmd
+index c057f94..c88cac9 100644
+--- a/scripts/run_min_cup.cmd
++++ b/scripts/run_min_cup.cmd
+@@ -3,7 +3,7 @@ rem One-shot laptop run of --preset demo-8gb-min on the cup photo. Paste back on
+ rem Run in an Anaconda Prompt with the env active, from the repo folder:  scripts\run_min_cup.cmd
+ setlocal
+ cd /d "%~dp0.."
+-set "OUT=outputs\teaser_cup_8gb_min5"
++set "OUT=outputs\teaser_cup_8gb_min6"
+ set "CACHE=outputs\teaser_cup_8gb_lama\stage2_layered"
+ if not exist "%OUT%\stage2_layered" mkdir "%OUT%\stage2_layered"
+ 
+diff --git a/tests/test_cli_preset.py b/tests/test_cli_preset.py
+index 4e45b29..08eebab 100644
+--- a/tests/test_cli_preset.py
++++ b/tests/test_cli_preset.py
+@@ -66,4 +66,4 @@ def test_min_preset_leaves_sharp_alone():
+     c = _run(["--preset", "demo-8gb-min"])["cfg"]
+     assert not (c.shape_depth or c.far_field or c.cut_rubber_sheet or c.back_layer or c.edge_band)
+     assert c.seam_fill and c.gen_scale_mult == 1.5 and c.outpaint_smooth_px > 0 and c.remove_with == "lama"
+-    assert c.outpaint_edge_guard and c.seam_color == "background"
++    assert c.outpaint_edge_guard and c.seam_color == "generated"  # v6: LaMa background with objects masked (v4: "background")
+diff --git a/tests/test_min_mode_v6.py b/tests/test_min_mode_v6.py
+new file mode 100644
+index 0000000..523fc56
+--- /dev/null
++++ b/tests/test_min_mode_v6.py
+@@ -0,0 +1,347 @@
++"""v6 (laptop v5 run, 2026-12-15): the seam points did more harm than good at +-12 deg.
++
++James: replace the dotted streaks with the background we already generate.
++A: seam colours from a generated background (LaMa with the objects masked), points no bigger than
++   SHARP's neighbouring background splats.
++B: remove SHARP Gaussians that become dotted streaks (in the gap at depth edges, or wholly outside
++   the frame), only where the 0-deg view cannot change.
++C: the pipeline renders no seam / A only / A+B side by side.
++"""
++
++import json
++import sys
++from pathlib import Path
++
++import numpy as np
++import pytest
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
++
++from demo_steps.camera_path import orbit_w2c  # noqa: E402
++from demo_steps.canvas_inpaint import CanvasCompleter  # noqa: E402
++from demo_steps.core import LayeredConfig, SceneArrays, grid_dedup, run_layered_core, variant_keep  # noqa: E402
++from demo_steps.coverage import band_metrics, variant_metrics  # noqa: E402
++from demo_steps.geometry import intrinsics, pixel_grid, unproject  # noqa: E402
++from demo_steps.streaks import covariance, find_streaks, offframe, projected_sigma_px  # noqa: E402
++from test_min_mode import BOX, MIN, F, H, W, _Rec, _scene  # noqa: E402
++
++DOWN = np.array([0.0, 1.0, 0.0])
++V6 = dict(seam_color="generated", streak_remove=True, seam_scale_mult=1.0, seam_scale_match=True)
++
++
++# ---------- a tiny EWA splat renderer (alpha compositing, gsplat's 0.3 px^2 AA) ----------
++
++def _render(means, scales, quats, colors, opac, K, w, h, w2c=None):
++    m = np.asarray(means, float)
++    cov = covariance(scales, quats)
++    if w2c is not None:
++        R = w2c[:3, :3]
++        m = m @ R.T + w2c[:3, 3]
++        cov = np.einsum("ij,njk,lk->nil", R, cov, R)
++    z = m[:, 2]
++    f = K[0, 0]
++    u = f * m[:, 0] / z + K[0, 2]
++    v = f * m[:, 1] / z + K[1, 2]
++    J = np.zeros((len(m), 2, 3))
++    J[:, 0, 0] = f / z
++    J[:, 0, 2] = -f * m[:, 0] / z**2
++    J[:, 1, 1] = f / z
++    J[:, 1, 2] = -f * m[:, 1] / z**2
++    c2 = np.einsum("nij,njk,nlk->nil", J, cov, J) + 0.3 * np.eye(2)
++    inv = np.linalg.inv(c2)
++    img = np.zeros((h, w, 3))
++    T = np.ones((h, w))
++    for i in np.argsort(z):
++        if z[i] <= 0:
++            continue
++        r = int(np.ceil(3 * np.sqrt(np.linalg.eigvalsh(c2[i]).max())))
++        u0, u1 = max(int(u[i]) - r, 0), min(int(u[i]) + r + 2, w)
++        v0, v1 = max(int(v[i]) - r, 0), min(int(v[i]) + r + 2, h)
++        if u0 >= u1 or v0 >= v1:
++            continue
++        yy, xx = np.mgrid[v0:v1, u0:u1]
++        dx, dy = xx - u[i], yy - v[i]
++        q = inv[i, 0, 0] * dx * dx + 2 * inv[i, 0, 1] * dx * dy + inv[i, 1, 1] * dy * dy
++        a = np.minimum(opac[i] * np.exp(-0.5 * q), 0.999)
++        a = np.where(q <= 9.0, a, 0.0)
++        img[v0:v1, u0:u1] += (T[v0:v1, u0:u1] * a)[..., None] * colors[i]
++        T[v0:v1, u0:u1] *= 1 - a
++    return img, 1 - T
++
++
++TW, TH, TF = 64, 48, 120.0
++Z_NEAR, Z_FAR, Z_GAP = 1.0, 1.6, 1.3
++
++
++def _ray_quat(p):
++    """wxyz quaternion turning the z axis onto the viewing ray through p (SHARP stretches along rays)."""
++    d = np.asarray(p, float) / np.linalg.norm(p)
++    axis = np.cross([0.0, 0.0, 1.0], d)
++    s, c = np.linalg.norm(axis), d[2]
++    if s < 1e-12:
++        return np.array([1.0, 0, 0, 0])
++    ang = np.arctan2(s, c)
++    return np.r_[np.cos(ang / 2), axis / s * np.sin(ang / 2)]
++TBOX = (22, 14, 42, 34)
++
++
++def _tiny():
++    """Opaque box in front of a wall, plus streak Gaussians (along their rays) and off-frame splats."""
++    K = intrinsics(TF, TW, TH)
++    uv = pixel_grid(TH, TW)
++    u, v = uv[:, 0], uv[:, 1]
++    front = (u >= TBOX[0]) & (u < TBOX[2]) & (v >= TBOX[1]) & (v < TBOX[3])
++    z = np.where(front, Z_NEAR, Z_FAR)
++    means = unproject(uv, z, K)
++    scales = np.repeat((0.6 * z / TF)[:, None], 3, 1)
++    colors = np.where(front[:, None], [0.2, 0.8, 0.2], [0.2, 0.2, 0.8])
++    opac = np.full(len(z), 0.999)
++    kinds = ["sharp"] * len(z)
++    qs = [np.array([1.0, 0, 0, 0])] * len(z)
++
++    def add(px, py, depth, sxy_px, sz, colour, op, kind):
++        nonlocal means, scales, colors, opac
++        p = unproject(np.array([[px, py]], float), np.array([depth]), K)
++        means = np.r_[means, p]
++        qs.append(_ray_quat(p[0]))
++        scales = np.r_[scales, [[sxy_px * depth / TF, sxy_px * depth / TF, sz]]]
++        colors = np.r_[colors, [colour]]
++        opac = np.r_[opac, [op]]
++        kinds.append(kind)
++
++    for py in range(18, 30, 2):  # stretched along the ray, in the gap, 5-6 px behind the box's right edge
++        add(36, py, Z_GAP, 0.3, 0.1, [1.0, 0.0, 1.0], 0.9, "hidden_streak")
++        add(37, py, Z_GAP, 0.3, 0.1, [1.0, 0.0, 1.0], 0.9, "hidden_streak")
++    for py in range(18, 30, 4):  # the same in front of the wall: visible at 0 deg, must stay
++        add(46, py, Z_GAP, 0.3, 0.1, [1.0, 0.0, 1.0], 0.9, "visible_streak")
++    zf = Z_FAR
++    add(-12, 20, zf, 0.6, 0.6 * zf / TF, [1.0, 1.0, 0.0], 0.9, "offframe")
++    add(TW + 12, 30, zf, 0.6, 0.6 * zf / TF, [1.0, 1.0, 0.0], 0.9, "offframe")
++    add(-1, 25, zf, 0.6, 0.6 * zf / TF, [1.0, 1.0, 0.0], 0.9, "edge_partial")
++    quats = np.array(qs)
++    near = np.full((TH, TW), Z_NEAR)
++    far = np.full((TH, TW), Z_FAR)
++    return means, scales, quats, colors, opac, K, np.array(kinds), near, far
++
++
++def test_finds_hidden_streaks_and_offframe_splats_only():
++    means, scales, quats, colors, opac, K, kinds, near, far = _tiny()
++    remove, rep = find_streaks(means, scales, quats, opac, K, TW, TH, np.ones(len(means), bool), near=near, far=far)
++    assert remove[kinds == "hidden_streak"].all()
++    assert not remove[kinds == "visible_streak"].any()
++    assert remove[kinds == "offframe"].all() and not remove[kinds == "edge_partial"].any()
++    assert not remove[kinds == "sharp"].any()
++    assert rep["n_edge_removed"] == (kinds == "hidden_streak").sum()
++    assert rep["n_edge_blocked_0deg"] == (kinds == "visible_streak").sum()
++    assert rep["n_offframe_removed"] == 2 and rep["n_removed"] == remove.sum()
++
++
++def test_removal_leaves_zero_degree_render_unchanged_and_clears_the_streak():
++    means, scales, quats, colors, opac, K, kinds, near, far = _tiny()
++    remove, _ = find_streaks(means, scales, quats, opac, K, TW, TH, np.ones(len(means), bool), near=near, far=far)
++    k = ~remove
++    a0, _ = _render(means, scales, quats, colors, opac, K, TW, TH)
++    b0, _ = _render(means[k], scales[k], quats[k], colors[k], opac[k], K, TW, TH)
++    assert np.abs(a0 - b0).max() * 255 < 0.5  # 0-deg view: same 8-bit image
++    piv = np.array([0.0, 0.0, Z_NEAR])
++    seen = 0.0
++    for yaw in (-12.0, 12.0):
++        w2c = orbit_w2c(piv, DOWN, yaw)
++        a, _ = _render(means, scales, quats, colors, opac, K, TW, TH, w2c)
++        b, _ = _render(means[k], scales[k], quats[k], colors[k], opac[k], K, TW, TH, w2c)
++        seen = max(seen, np.abs(a - b).max())
++    assert seen > 0.1  # the removed Gaussians did show off the source view
++
++
++def test_offframe_uses_the_projected_footprint():
++    means, scales, quats, colors, opac, K, kinds, *_ = _tiny()
++    off = offframe(means, scales, quats, K, TW, TH)
++    assert off[kinds == "offframe"].all() and not off[kinds == "edge_partial"].any() and not off[kinds == "sharp"].any()
++
++
++def test_projected_sigma_of_an_isotropic_splat():
++    m = np.array([[0.0, 0.0, 2.0]])
++    s = np.full((1, 3), 0.01)
++    q = np.array([[1.0, 0, 0, 0]])
++    assert abs(projected_sigma_px(m, s, q, 100.0)[0] - 0.5) < 1e-9
++
++
++# ---------- integration on the laptop-size scene ----------
++
++def _run_v6(cfg=None, streaks=False, **kw):
++    sc, layout, masks, K = _scene(**kw)
++    n_sharp = len(sc.means)
++    extra = []
++    if streaks:  # stretched Gaussians in the gap, 4 px inside the cup's right edge, and two off-frame splats
++        for py in range(BOX[1] + 30, BOX[3] - 30, 3):
++            extra.append(((BOX[2] - 5, py), 1.06, (0.3, 0.3), 0.05))
++        extra.append(((-20, 150), 1.12, (0.6, 0.6), 0.6 * 1.12 / F))
++        extra.append(((W + 20, 150), 1.12, (0.6, 0.6), 0.6 * 1.12 / F))
++        for (px, py), z, (sx, sy), sz in extra:
++            p = unproject(np.array([[px, py]], float), np.array([z]), K)
++            sc.means = np.r_[sc.means, p]
++            sc.scales = np.r_[sc.scales, [[sx * z / F, sy * z / F, sz]]]
++            sc.quats = np.r_[sc.quats, [_ray_quat(p[0])]]
++            sc.colors = np.r_[sc.colors, [[1.0, 0.0, 1.0]]]
++            sc.opacities = np.r_[sc.opacities, [0.9]]
++    lama = _Rec((10, 200, 10))
++    res = run_layered_core(
++        sc, np.full((H, W, 3), 90, np.uint8), layout, masks,
++        CanvasCompleter(backend=_Rec((90, 90, 90)), seeds=(0,), prefill=None, color_fix=False), np.array([0.0, 0.0, 1.0]), None,
++        LayeredConfig(**{**MIN, **V6, **(cfg or {})}), dedup_fn=grid_dedup,
++        remover=CanvasCompleter(backend=lama, seeds=(0,), prefill=None, color_fix=False),
++    )
++    return res, n_sharp, len(extra), lama
++
++
++def test_seam_colour_comes_from_the_generated_background():
++    from demo_steps.layer_lift import srgb_to_linear
++
++    res, n0, _, lama = _run_v6()
++    s = res.report["seam"]
++    assert s["coloured_from"] == "generated" and s["n_lifted"] > 0
++    gen = [c for c in lama.calls if c[0] == "gen"]
++    assert len(gen) == 1
++    obj_px = (BOX[2] - BOX[0]) * (BOX[3] - BOX[1])
++    assert gen[0][2] >= obj_px  # the whole object is masked, LaMa cannot paint it back
++    c = res.scene.colors[res.groups == 1]
++    green = srgb_to_linear(np.array([10, 200, 10]) / 255.0)
++    assert np.abs(c - green).max() < 0.02
++
++
++def test_seam_points_no_bigger_than_sharp_background_splats():
++    res, *_ = _run_v6()
++    seam = res.groups == 1
++    z = res.scene.means[seam, 2]
++    sigma_px = res.scene.scales[seam].max(axis=1) * F / z  # on-axis footprint, as for the wall's splats
++    assert sigma_px.max() <= 0.6 + 1e-6  # the wall's splats are 0.6 px
++    assert res.report["seam"]["scale_px"]["max"] <= 0.6 + 1e-6
++
++
++def test_groups_and_variants():
++    res, n0, *_ = _run_v6()
++    g = res.groups
++    assert (g[:n0] == 0).all()
++    assert (g == 1).sum() == res.report["seam"]["n_lifted"]
++    assert (g == 2).sum() == res.report["layer_A"]["n_lifted"]
++    v = variant_keep(res.groups, res.keep)
++    assert list(v) == ["no_seam", "A_only", "A_B"]
++    assert not v["no_seam"][g == 1].any() and v["no_seam"][g != 1].all()
++    assert v["A_only"].all()
++    assert np.array_equal(v["A_B"], res.keep)
++
++
++def test_streak_removal_in_the_pipeline():
++    res, n0, n_extra, _ = _run_v6(streaks=True)
++    st = res.report["streaks"]
++    removed = ~res.keep[:n0 + n_extra]
++    assert removed[n0:].sum() == n_extra  # every injected streak and off-frame splat
++    assert not removed[:n0].any()  # no ordinary SHARP Gaussian
++    assert st["n_removed"] == n_extra and st["n_offframe_removed"] == 2
++    assert res.keep[n0 + n_extra:].all()  # generated points are never removed
++    assert res.images["streaks_removed"].any()
++
++
++def test_no_streak_removal_keeps_everything():
++    res, *_ = _run_v6(cfg=dict(streak_remove=False), streaks=True)
++    assert res.keep.all() and "streaks" not in res.report
++
++
++def test_generated_falls_back_to_background_without_a_remover():
++    sc, layout, masks, K = _scene()
++    res = run_layered_core(
++        sc, np.full((H, W, 3), 90, np.uint8), layout, masks,
++        CanvasCompleter(backend=_Rec((90, 90, 90)), seeds=(0,), prefill=None, color_fix=False), np.array([0.0, 0.0, 1.0]), None,
++        LayeredConfig(**dict(MIN, **V6)), dedup_fn=grid_dedup, remover=None,
++    )
++    assert res.report["seam"]["coloured_from"] == "background"
++
++
++def test_band_metrics_see_dots_but_not_a_smooth_fill():
++    h, w = 40, 60
++    region = np.zeros((h, w), bool)
++    region[10:30, 10:50] = True
++    smooth = np.full((h, w, 3), 120, np.uint8)
++    dotted = smooth.copy()
++    dotted[12:28:3, 12:48:3] = 20
++    alpha = np.ones((h, w))
++    alpha[15:18, 20:30] = 0.2
++    a = band_metrics(smooth, np.ones((h, w)), region)
++    b = band_metrics(dotted, alpha, region)
++    assert a["hf"] == 0.0 and a["low_alpha"] == 0
++    assert b["hf"] > 5.0 and b["low_alpha"] == 30
++
++
++def test_variant_metrics_with_a_fake_renderer():
++    h, w = 60, 80
++    edges = np.zeros((h, w), bool)
++    edges[20:40, 40] = True
++    smooth = np.full((h, w, 3), 100, np.uint8)
++    dotted = smooth.copy()
++    dotted[22:38:3, 34:46:3] = 10  # streak dots next to the edge
++    renders = {"SHARP": dotted, "fix": smooth}
++
++    def render(name, yaw):
++        img = smooth if yaw == 0.0 else renders[name]
++        a = np.ones((h, w))
++        if yaw != 0.0 and name == "SHARP":
++            a[:, :4] = 0.0  # a hole in the frame strip
++        return img, a
++
++    out = variant_metrics({"SHARP": "SHARP", "fix": "fix"}, render, edges, 5, {"left": 4, "right": 0}, 12.0, h, w)
++    assert list(out) == ["SHARP", "fix"]
++    assert out["fix"]["zero_view"] == {"changed_px": 0, "max_abs": 0}
++    assert out["SHARP"]["edge"]["+12"]["hf"] > out["fix"]["edge"]["+12"]["hf"] == 0.0
++    assert out["SHARP"]["border"]["-12"]["low_alpha"] == h * 4 and out["fix"]["low_alpha"]["-12"] == 0
++
++
++def test_summary_has_one_line_per_variant_and_the_streak_counts(tmp_path):
++    from min_summary import build_summary
++
++    st = tmp_path / "stage2_layered"
++    st.mkdir()
++    cov = {
++        "SHARP": {"-12": {"low_alpha_px": 8000}, "+12": {"low_alpha_px": 4000}},
++        "ours": {"-12": {"low_alpha_px": 500}, "+12": {"low_alpha_px": 150}},
++        "zero_view_diff": {"changed_px": 200, "max_abs": 13},
++        "variants": {
++            name: {"low_alpha": {"-12": 1, "+12": 2}, "zero_view": {"changed_px": 3, "max_abs": 4},
++                   "edge": {"-12": {"hf": 1.5, "low_alpha": 5}, "+12": {"hf": 2.5, "low_alpha": 6}},
++                   "border": {"-12": {"hf": 3.5, "low_alpha": 7}, "+12": {"hf": 4.5, "low_alpha": 8}}}
++            for name in ("SHARP", "no_seam", "A_only", "A_B")
++        },
++    }
++    (st / "coverage_gsplat.json").write_text(json.dumps(cov))
++    (st / "layered_report.json").write_text(json.dumps(dict(streaks=dict(n_edge_candidates=9, n_edge_removed=5, n_edge_blocked_0deg=4,
++                                                                         n_offframe_removed=7, n_removed=12))))
++    text = build_summary(tmp_path, 0, 0, tmp_path / "p.txt", tmp_path / "r.log")
++    lines = text.splitlines()
++    for name in ("no_seam", "A_only", "A_B"):
++        assert sum(ln.startswith(f"variant {name}:") for ln in lines) == 1
++    assert "edge_removed=5" in text and "offframe_removed=7" in text and "blocked_0deg=4" in text
++    assert len(lines) <= 16
++
++
++def test_preset_turns_on_v6():
++    from test_cli_preset import _run
++
++    cfg = _run(["--preset", "demo-8gb-min"])["cfg"]
++    assert cfg.seam_color == "generated" and cfg.streak_remove and cfg.compare_variants
++    assert cfg.seam_scale_mult == 1.0 and cfg.seam_scale_match
++
++
++def test_smaller_seam_points_still_close_the_gaps_that_no_seam_leaves():
++    from demo_steps.geometry import zbuffer_depth
++    from demo_steps.reveal import footprint_radius_px
++
++    res, *_ = _run_v6()
++    K = intrinsics(F, W, H)
++    holes = {}
++    for name, k in variant_keep(res.groups, res.keep).items():
++        m, s = res.scene.means[k], res.scene.scales[k]
++        r = footprint_radius_px(m, s, F)
++        holes[name] = [int((~np.isfinite(zbuffer_depth(m, K, W, H, w2c=orbit_w2c(np.array([0.0, 0.0, 1.0]), DOWN, y), radius_px=r))).sum())
++                       for y in (-12.0, 12.0)]
++    assert holes["A_B"] == [0, 0] and holes["A_only"] == [0, 0]
++    assert min(holes["no_seam"]) > 500
+-- 
+2.43.0
+

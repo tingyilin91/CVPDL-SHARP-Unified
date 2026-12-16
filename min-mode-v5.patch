@@ -1,0 +1,393 @@
+From dd1221cce339a324c0ad71386705619bd01146a4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 19:55:40 +0000
+Subject: [PATCH] demo-8gb-min v5: seam colour spreads through the raw band,
+ reference skips the depth edge and object masks
+
+v4 laptop run: seam points at +12 deg still showed cup/cork colours (d_to_bg 224, d_to_fg 10.4).
+The 0-deg alpha filter dropped the soft outline, the colour spread could only move through the
+kept pixels, never reached them, and the fallback kept the original (object) colour.
+
+- background_colour_fill spreads through the raw band, returns which pixels it coloured; unreached
+  pixels are dropped instead of keeping the object colour (seam.n_unreached)
+- colour_reference: skip seam_ref_backoff_px (6) past the depth edge and seam_ref_mask_px (6)
+  around parsed object masks (depth edge vs colour outline misalignment)
+- seam_band(ref_extra_px) lets the far-side reference reach past the backoff
+- summary.txt prints ref_px, colour_ref_px, n_unreached; run_min_cup.cmd writes teaser_cup_8gb_min5
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RUN_DEMO.md               |   5 +-
+ demo_steps/core.py        |  27 ++++++-
+ demo_steps/seam_fill.py   |  38 +++++++--
+ scripts/min_summary.py    |   2 +
+ scripts/run_min_cup.cmd   |   2 +-
+ tests/test_min_mode_v5.py | 161 ++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 223 insertions(+), 12 deletions(-)
+ create mode 100644 tests/test_min_mode_v5.py
+
+diff --git a/RUN_DEMO.md b/RUN_DEMO.md
+index ed49790..5044c18 100644
+--- a/RUN_DEMO.md
++++ b/RUN_DEMO.md
+@@ -113,6 +113,9 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb-min -
+ - 畫框外的點在 SHARP 邊緣半透明處縮小或略過（`--outpaint-edge-guard`），`layer_A.zero_view_est` 是估計的 0° 外溢像素。
+ - `seam.color_check`：細帶點平均顏色與附近背景（`d_to_bg`）、與它蓋住的物體（`d_to_fg`）的 RGB 距離；
+   `d_to_bg` 小、`d_to_fg` 大就表示細帶是背景色，不會變成杯子殘影。
++  取色離深度斷層至少 6 px（`seam_ref_backoff_px`），並避開物件遮罩外擴 6 px（`seam_ref_mask_px`，SHARP 的深度斷層和顏色輪廓可能差 3–5 px）。
++  顏色從過濾前的原始細帶傳過去，所以 0° 過濾後留在物體內側的點也拿得到背景色；傳不到的點直接丟掉（`seam.n_unreached`），不再沿用原圖顏色。
++  `summary.txt` 的 `seam colour ref` 一行印 `ref_px`、`colour_ref_px`、`n_unreached`。
+ - 細帶占畫面超過 30%（`--seam-max-frac`，杯子照片斷層正確時是 21%）時，`layered_report.json` 的 `warnings` 會記一筆。
+ - 0° 不透出：細帶點只放在 SHARP 自己的點在前面累積不透明度 ≥ 0.998 的地方（`--seam-min-alpha`，含周圍 3 px），
+   `seam.zero_view_est` 是估計的 0° 受影響像素；`layer_A.border_soft_px` 是畫框邊 2 px 內 SHARP 半透明的像素
+@@ -123,7 +126,7 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb-min -
+   （`width_px`、`band_px`、`n_lifted`）、`coverage_gsplat.json` 的 `zero_view_diff`（0° 時和 SHARP 的差，應為 0）、`zero_view_diff.png`。
+ - 一鍵執行（筆電，Anaconda Prompt、`conda activate sharp`、cd 到 repo）：`scripts\run_min_cup.cmd`。
+   先設好 VS 2022 x64（依序試 Program Files 與 Program Files (x86) 下的 Community/Professional/Enterprise/BuildTools，找不到 `cl.exe` 就停）與 CUDA 12.6（找不到 `nvcc.exe` 就停）、`USE_HUB_KERNELS=NO`，
+-  再跑 pytest、複製 `outputs\teaser_cup_8gb_lama` 的場景快取、跑杯子到 `outputs\teaser_cup_8gb_min4`，
++  再跑 pytest、複製 `outputs\teaser_cup_8gb_lama` 的場景快取、跑杯子到 `outputs\teaser_cup_8gb_min5`，
+   最後只印精簡結果並存成 `summary.txt`。
+ - 限制：SHARP 輪廓半透明的地方不補點，所以 ±12° 時輪廓旁可能留幾個像素的細縫。細帶最寬 20 px，前後深度差很大（±12° 視差超過 20 px）的地方仍可能有細縫。
+ 
+diff --git a/demo_steps/core.py b/demo_steps/core.py
+index d146120..036551d 100644
+--- a/demo_steps/core.py
++++ b/demo_steps/core.py
+@@ -20,7 +20,7 @@ from .layer_lift import extrapolate_canvas_depth, fill_back_depth, lift_pixels
+ from .reveal import back_layer_reveal, depth_edge_band, footprint_radius_px, outpaint_margins
+ from .rubber_sheet import cut_rubber_sheet, orbit_baseline
+ from .scene_parse import SceneLayout
+-from .seam_fill import background_colour_fill, band_warning, box_mean, colour_check, front_alpha, grow_fill, outpaint_edge_guard, seam_band
++from .seam_fill import background_colour_fill, band_warning, box_mean, colour_check, colour_reference, front_alpha, grow_fill, outpaint_edge_guard, seam_band
+ from .shape_depth import (
+     choose_normal,
+     disc_normal_candidates,
+@@ -84,6 +84,8 @@ class LayeredConfig:
+     seam_max_frac: float = 0.30  # close-up photos have many real edges (cup photo: 21% with clean edges)  # warn when the band covers more of the image than this
+     seam_min_alpha: float = 0.998  # seam points only where SHARP is this opaque at 0 deg (no show-through)
+     seam_alpha_radius: int = 3  # ... over this neighbourhood (a 1.5x splat spills ~3 px)
++    seam_ref_backoff_px: int = 6  # take seam colours this far past the depth edge (depth and colour edges can be 3-5 px apart)
++    seam_ref_mask_px: int = 6  # ... and this far outside the parsed object masks (< 0: ignore the masks)
+     outpaint_edge_guard: bool = False  # shrink/drop margin splats that would show through soft SHARP edges at 0 deg
+     outpaint_depth_bias: float = 0.0
+     outpaint_smooth_px: int = 0  # box-smooth the outpaint depth (inverse depth) so the margin does not crack
+@@ -287,6 +289,7 @@ def run_layered_core(
+     for it, m in zip(layout.items, masks):
+         if it.kind == "object":
+             obj |= m
++    obj_raw = obj.copy()
+     obj = dilate(obj, cfg.obj_dilate) if obj.any() else obj
+     back_depth = fill_back_depth(depth_full, obj, rel_eps=0.02) if obj.any() else depth_full.copy()
+     band = np.zeros((H, W), dtype=bool)
+@@ -318,6 +321,7 @@ def run_layered_core(
+             jump_radius=cfg.seam_jump_radius, min_px=cfg.seam_min_px, max_px=cfg.seam_max_px, smooth_px=cfg.seam_smooth_px,
+             depth_bias=cfg.seam_depth_bias, jump_ratio=cfg.seam_jump_ratio, curv_ratio=cfg.seam_curv_ratio,
+             denoise_px=cfg.seam_denoise_px, return_info=True,
++            ref_extra_px=cfg.seam_ref_backoff_px + max(cfg.seam_ref_mask_px, 0) + 4,
+         )
+         images["seam_edges"] = seam_info["edges"]
+         images["seam_depth_mm"] = np.clip(np.nan_to_num(depth_full * 1000.0, posinf=0.0), 0, 65535).astype(np.uint16)
+@@ -369,13 +373,28 @@ def run_layered_core(
+         tags = _append(scene, tags, _subset(gb, keep), TAG_GENERATED)
+         rep["layer_B"] = dict(info_b, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()))
+     if seam.any() and (cfg.seam_color == "background" or b_by is not None):
++        cref = seam_info["ref"]
+         if cfg.seam_color == "background":
+-            img_s = background_colour_fill(rgb_u8, seam, seam_info["ref"], steps=2 * seam_w + 2)
+-            info_s = dict(coloured_from="background")
++            cref = colour_reference(
++                seam_info["ref"], seam_info["edges"], obj_raw if cfg.seam_ref_mask_px >= 0 else None,
++                cfg.seam_ref_backoff_px, max(cfg.seam_ref_mask_px, 0),
++            )
++            gap = cfg.seam_ref_backoff_px + max(cfg.seam_ref_mask_px, 0) + 4 + seam_w  # as far as the reference reaches
++            # spread through the raw band (before the 0-deg alpha filter) and the gap left by backoff / masks
++            img_s, coloured = background_colour_fill(
++                rgb_u8, seam, cref, steps=3 * seam_w + gap + 2, through=dilate(images["seam_band_raw"], gap)
++            )
++            info_s = dict(coloured_from="background", ref_px=int(seam_info["ref"].sum()), colour_ref_px=int(cref.sum()),
++                          n_unreached=int((seam & ~coloured).sum()))
++            images["seam_colour_ref"] = cref
++            seam = seam & coloured  # never fall back to the original colour (= the object, i.e. the ghost)
++            seam_bg = np.where(seam, seam_bg, np.nan)
+         else:
+             img_s, info_s = b_by.complete(rgb_u8, seam, prompt)
+             info_s = dict(info_s, coloured_from="remover" if remover is not None else "flux")
+-        rep["seam"]["color_check"] = colour_check(rgb_u8, img_s, seam, seam_info["ref"], seam_w)
++        rep["seam"]["color_check"] = colour_check(
++            rgb_u8, img_s, seam, cref, seam_w + cfg.seam_ref_backoff_px + max(cfg.seam_ref_mask_px, 0)
++        )
+         images["inpaint_seam"] = img_s
+         gs = lift_pixels(img_s, seam_bg, seam, K, scale_mult=cfg.gen_scale_mult)
+         keep = dedup_fn(scene.means, gs["means"], min_dist) if cfg.dedup_generated else np.ones(len(gs["means"]), bool)
+diff --git a/demo_steps/seam_fill.py b/demo_steps/seam_fill.py
+index 49f0bd2..efeca3b 100644
+--- a/demo_steps/seam_fill.py
++++ b/demo_steps/seam_fill.py
+@@ -153,6 +153,7 @@ def seam_band(
+     curv_ratio: float = 0.04,
+     denoise_px: int = 2,
+     return_info: bool = False,
++    ref_extra_px: int = 0,
+ ):
+     """Returns (band, background_depth (nan outside band), width_px = widest band[, info: edges and the far-side pixels]).
+ 
+@@ -172,13 +173,15 @@ def seam_band(
+     w_edge = np.clip(np.ceil(np.nan_to_num(shift)) + 2, min_px, max_px)
+     width = int(w_edge[disc].max())
+     zone = np.zeros(shape, bool)
++    zone_ref = np.zeros(shape, bool)  # the far side may reach further, so colours can be taken away from the edge
+     for w in sorted({int(x) for x in np.unique(w_edge[disc])}):  # each edge reaches only as far as it opens
+         zone |= dilate(disc & (w_edge == w), max(w - jump_radius, 1))  # edge pixels already sit jump_radius off
++        zone_ref |= dilate(disc & (w_edge == w), max(w - jump_radius, 1) + max(int(ref_extra_px), 0))
+     with np.errstate(invalid="ignore"):
+-        mid = grow_fill(np.sqrt(lo * hi), disc, zone, steps=width + 1)  # each edge's own split depth
++        mid = grow_fill(np.sqrt(lo * hi), disc, zone_ref, steps=width + int(ref_extra_px) + 1)  # each edge's own split depth
+         finite = np.isfinite(dm) & np.isfinite(mid)
+         band = zone & finite & (dm < mid)
+-        ref = zone & finite & (dm >= mid) & ~(depth < mid)  # far side in the raw depth too (the median rounds corners)
++        ref = zone_ref & finite & (dm >= mid) & ~(depth < mid)  # far side in the raw depth too (the median rounds corners)
+     bg = grow_fill(dm, ref, band, steps=2 * width + 2)
+     bg = box_mean(bg, band & np.isfinite(bg), smooth_px) if smooth_px > 0 else bg
+     band &= np.isfinite(bg)
+@@ -186,18 +189,41 @@ def seam_band(
+     return (band, bg, width, dict(edges=disc, ref=ref)) if return_info else (band, bg, width)
+ 
+ 
+-def background_colour_fill(rgb_u8: np.ndarray, band: np.ndarray, ref: np.ndarray, steps: int) -> np.ndarray:
++def colour_reference(ref: np.ndarray, edges: np.ndarray, object_mask: np.ndarray | None, backoff_px: int, mask_px: int) -> np.ndarray:
++    """Far-side pixels that are safe to take colours from.
++
++    SHARP's depth edge and the object's colour edge need not line up: when the depth jump sits a few px
++    inside the object's outline, the first "far" pixels still show the object (ghost colours). So step
++    backoff_px away from the depth edge, and stay mask_px outside the parsed object masks.
++    """
++    out = ref & ~dilate(edges, backoff_px) if backoff_px > 0 and edges.any() else ref.copy()
++    if object_mask is not None and object_mask.any():
++        out &= ~(dilate(object_mask, mask_px) if mask_px > 0 else object_mask)
++    return out
++
++
++def background_colour_fill(
++    rgb_u8: np.ndarray, band: np.ndarray, ref: np.ndarray, steps: int, through: np.ndarray | None = None
++) -> tuple[np.ndarray, np.ndarray]:
+     """Colour the band from the far (background) side only: ring-by-ring spread of the ref pixels' colours.
+ 
+     LaMa on a thin band on the object's own surface sees mostly the object and paints it back (ghost);
+     the band's points sit at background depth, so they must carry background colour.
++    The colours spread through `through` (the raw band before any filtering, plus the gap left by the
++    reference backoff), so pixels the 0-deg alpha filter kept deep inside the object are still reached.
++    Returns (image, coloured): band pixels the spread never reached are NOT coloured (the caller drops
++    them) - falling back to the original colour is exactly the object colour, i.e. the ghost.
+     """
+     out = rgb_u8.copy()
+     known = ref & ~band
++    target = (band if through is None else (through | band)) & ~known
++    coloured = band.copy()
+     for c in range(3):
+-        g = grow_fill(rgb_u8[..., c].astype(np.float64), known, band, steps)
+-        out[..., c] = np.where(band & np.isfinite(g), np.clip(np.round(np.nan_to_num(g)), 0, 255), rgb_u8[..., c]).astype(np.uint8)
+-    return out
++        g = grow_fill(rgb_u8[..., c].astype(np.float64), known, target, steps)
++        ok = band & np.isfinite(g)
++        coloured &= ok
++        out[..., c] = np.where(ok, np.clip(np.round(np.nan_to_num(g)), 0, 255), rgb_u8[..., c]).astype(np.uint8)
++    return out, coloured
+ 
+ 
+ def colour_check(rgb_u8: np.ndarray, filled_u8: np.ndarray, band: np.ndarray, ref: np.ndarray, radius: int) -> dict:
+diff --git a/scripts/min_summary.py b/scripts/min_summary.py
+index 7000b67..1d3422e 100644
+--- a/scripts/min_summary.py
++++ b/scripts/min_summary.py
+@@ -52,6 +52,8 @@ def build_summary(out: Path, pytest_rc: int, run_rc: int | None, pytest_log: Pat
+         cc = seam["color_check"]
+         lines.append(f"seam colour: from={seam.get('coloured_from')}, mean_rgb={cc.get('seam_mean_rgb')}, "
+                      f"d_to_bg={cc.get('d_to_bg')}, d_to_fg={cc.get('d_to_fg')} (small d_to_bg, large d_to_fg = no ghost)")
++        lines.append(f"seam colour ref: ref_px={seam.get('ref_px')}, colour_ref_px={seam.get('colour_ref_px')}, "
++                     f"n_unreached={seam.get('n_unreached')} (unreached band pixels are dropped)")
+     la = rep.get("layer_A")
+     if la:
+         lines.append(f"layer_A: n_lifted={la.get('n_lifted')}, border_soft_px={la.get('border_soft_px')}, "
+diff --git a/scripts/run_min_cup.cmd b/scripts/run_min_cup.cmd
+index 3a6f3ed..c057f94 100644
+--- a/scripts/run_min_cup.cmd
++++ b/scripts/run_min_cup.cmd
+@@ -3,7 +3,7 @@ rem One-shot laptop run of --preset demo-8gb-min on the cup photo. Paste back on
+ rem Run in an Anaconda Prompt with the env active, from the repo folder:  scripts\run_min_cup.cmd
+ setlocal
+ cd /d "%~dp0.."
+-set "OUT=outputs\teaser_cup_8gb_min4"
++set "OUT=outputs\teaser_cup_8gb_min5"
+ set "CACHE=outputs\teaser_cup_8gb_lama\stage2_layered"
+ if not exist "%OUT%\stage2_layered" mkdir "%OUT%\stage2_layered"
+ 
+diff --git a/tests/test_min_mode_v5.py b/tests/test_min_mode_v5.py
+new file mode 100644
+index 0000000..50b180c
+--- /dev/null
++++ b/tests/test_min_mode_v5.py
+@@ -0,0 +1,161 @@
++"""v5: seam colours (laptop v4 run, 2026-12-15).
++
++v4 still drew cup-blue and cork-beige seam points at +12 deg (d_to_bg 224, d_to_fg 10.4).
++Cause, reproduced here: SHARP's soft outline makes the 0-deg alpha filter drop the band's outer
++pixels, the colour spread could only travel through the kept pixels, never reached them, and the
++fallback kept the original (object) colour. Also guarded: SHARP's depth edge can sit a few px
++inside the object's colour outline, so the first "far" pixels still show the object.
++"""
++
++import sys
++from pathlib import Path
++
++import numpy as np
++import pytest
++
++from demo_steps.canvas_inpaint import CanvasCompleter
++from demo_steps.core import LayeredConfig, grid_dedup, run_layered_core
++from demo_steps.seam_fill import background_colour_fill, colour_reference
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
++
++from test_min_mode import BOX, MIN, H, W, _Rec, _scene  # noqa: E402
++
++RED, BLUE = (200, 30, 30), (30, 30, 200)
++
++
++def _rgb(grow=0):
++    """Object red, background blue; the red outline is `grow` px larger than the depth box (< 0: smaller)."""
++    rgb = np.empty((H, W, 3), np.uint8)
++    rgb[:] = BLUE
++    rgb[BOX[1] - grow : BOX[3] + grow, BOX[0] - grow : BOX[2] + grow] = RED
++    return rgb
++
++
++def _colour_box_mask(grow):
++    m = np.zeros((H, W), bool)
++    m[BOX[1] - grow : BOX[3] + grow, BOX[0] - grow : BOX[2] + grow] = True
++    return m
++
++
++def _run(rgb, cfg=None, mask_grow=None, **kw):
++    sc, layout, masks, K = _scene(**kw)
++    if mask_grow is not None:  # SAM follows the colour outline, not SHARP's depth edge
++        m = _colour_box_mask(mask_grow)
++        masks = [m, ~m]
++    res = run_layered_core(
++        sc, rgb, layout, masks,
++        CanvasCompleter(backend=_Rec((90, 90, 90)), seeds=(0,), prefill=None, color_fix=False), np.array([0.0, 0.0, 1.0]), None,
++        LayeredConfig(**dict(MIN, **(cfg or {}))), dedup_fn=grid_dedup,
++        remover=CanvasCompleter(backend=_Rec((10, 200, 10)), seeds=(0,), prefill=None, color_fix=False),
++    )
++    return res
++
++
++def _lifted_seam_colours(res):
++    s = res.report["seam"]
++    img = res.images["inpaint_seam"]
++    assert s["n_lifted"] > 0
++    return s, img
++
++
++def _frac_near(img, mask, colour, tol=30):
++    px = img[mask].astype(np.int64)
++    return float((np.abs(px - np.array(colour)).max(axis=1) <= tol).mean())
++
++
++def test_soft_outline_seam_is_background_not_object():
++    """The v4 laptop failure: kept pixels sit behind a dropped soft outline."""
++    res = _run(_rgb(), edge_ring=2)
++    s, img = _lifted_seam_colours(res)
++    raw = res.images["seam_band_raw"]
++    kept = res.images["seam_band"]
++    assert kept.sum() < raw.sum()  # the outline really was filtered out
++    cc = s["color_check"]
++    assert cc["d_to_bg"] < 20 and cc["d_to_fg"] > 150, cc
++    assert s["n_unreached"] == 0
++
++
++@pytest.mark.parametrize("grow", [3, 4, 5])
++def test_colour_outline_wider_than_depth_edge_backoff_alone(grow):
++    """Depth edge 3-5 px inside the red outline, no help from the masks: backoff must skip the red rim."""
++    res = _run(_rgb(grow), cfg=dict(seam_ref_mask_px=-1))
++    s, img = _lifted_seam_colours(res)
++    assert s["color_check"]["d_to_bg"] < 20, s["color_check"]
++    assert s["color_check"]["d_to_fg"] > 150, s["color_check"]
++
++
++@pytest.mark.parametrize("grow", [3, 5])
++def test_colour_outline_wider_than_depth_edge_mask_alone(grow):
++    """Same misalignment, no backoff: the object mask (colour outline) keeps the red rim out."""
++    res = _run(_rgb(grow), cfg=dict(seam_ref_backoff_px=0), mask_grow=grow)
++    s, _ = _lifted_seam_colours(res)
++    assert s["color_check"]["d_to_bg"] < 20 and s["color_check"]["d_to_fg"] > 150, s["color_check"]
++
++
++def test_without_backoff_and_masks_the_rim_leaks_red():
++    """Control: the misalignment really is a failure mode when both guards are off."""
++    res = _run(_rgb(5), cfg=dict(seam_ref_backoff_px=0, seam_ref_mask_px=-1))
++    cc = res.report["seam"]["color_check"]
++    assert cc["d_to_bg"] > 60, cc
++
++
++def test_colour_outline_inside_depth_edge_still_background():
++    res = _run(_rgb(-4), mask_grow=-4)
++    s, _ = _lifted_seam_colours(res)
++    assert s["color_check"]["d_to_bg"] < 20, s["color_check"]
++
++
++def test_unreached_band_pixels_are_dropped_not_kept_as_object_colour():
++    band = np.zeros((40, 40), bool)
++    band[10:20, 10:20] = True
++    ref = np.zeros_like(band)  # nothing to take colours from
++    rgb = np.full((40, 40, 3), RED, np.uint8)
++    out, coloured = background_colour_fill(rgb, band, ref, steps=30)
++    assert not coloured.any()
++    res = _run(_rgb(), cfg=dict(seam_ref_mask_px=400))  # masks swallow every far-side pixel
++    s = res.report["seam"]
++    assert s["colour_ref_px"] == 0 and s["n_lifted"] == 0 and s["n_unreached"] > 0
++
++
++def test_colour_spreads_through_the_raw_band_to_isolated_pixels():
++    band_raw = np.zeros((30, 30), bool)
++    band_raw[:, 10:20] = True
++    kept = np.zeros_like(band_raw)
++    kept[:, 16:20] = True  # far from the reference, cut off by dropped pixels
++    ref = np.zeros_like(band_raw)
++    ref[:, 2:8] = True
++    rgb = np.zeros((30, 30, 3), np.uint8)
++    rgb[:, :10] = BLUE
++    rgb[:, 10:] = RED
++    _, coloured_v4 = background_colour_fill(rgb, kept, ref, steps=40)
++    assert not coloured_v4.any()  # v4 behaviour: never reached
++    out, coloured = background_colour_fill(rgb, kept, ref, steps=40, through=band_raw | (~ref & ~kept))
++    assert coloured[kept].all() and (out[kept] == BLUE).all()
++
++
++def test_colour_reference_backoff_and_mask():
++    ref = np.zeros((30, 30), bool)
++    ref[:, :12] = True
++    edges = np.zeros_like(ref)
++    edges[:, 12] = True
++    obj = np.zeros_like(ref)
++    obj[:, 13:] = True
++    r = colour_reference(ref, edges, None, backoff_px=4, mask_px=0)
++    assert r[:, :8].all() and not r[:, 8:].any()
++    r = colour_reference(ref, edges, obj, backoff_px=0, mask_px=6)
++    assert r[:, :7].all() and not r[:, 7:].any()
++
++
++def test_summary_prints_reference_pixels(tmp_path):
++    import json
++
++    from min_summary import build_summary
++
++    st = tmp_path / "stage2_layered"
++    st.mkdir()
++    (st / "layered_report.json").write_text(json.dumps(dict(seam=dict(
++        band_px=10, kept_px=5, n_lifted=4, coloured_from="background", ref_px=900, colour_ref_px=600, n_unreached=1,
++        color_check=dict(seam_mean_rgb=[1, 2, 3], d_to_bg=5.0, d_to_fg=200.0)))))
++    text = build_summary(tmp_path, 0, 0, tmp_path / "p.txt", tmp_path / "r.log")
++    assert "ref_px=900" in text and "colour_ref_px=600" in text and "n_unreached=1" in text
+-- 
+2.43.0
+

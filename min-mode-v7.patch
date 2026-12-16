@@ -1,0 +1,617 @@
+From b3484a6b304558ef8a49360b45949230dbdc565e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 20:51:45 +0000
+Subject: [PATCH] demo-8gb-min v7: seam points only where the scene without
+ them has holes, SHARP vs final video, hole location report
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RUN_DEMO.md                    |  11 ++-
+ demo_steps/alpha_render.py     |  71 ++++++++++++++
+ demo_steps/cli.py              |   7 +-
+ demo_steps/core.py             |  65 +++++++++++--
+ demo_steps/coverage.py         |  42 ++++++++-
+ demo_steps/layered_pipeline.py |  11 ++-
+ run_unified_pipeline.py        |  26 +++++-
+ scripts/min_summary.py         |  12 +++
+ scripts/run_min_cup.cmd        |   2 +-
+ tests/test_min_mode_v7.py      | 164 +++++++++++++++++++++++++++++++++
+ 10 files changed, 387 insertions(+), 24 deletions(-)
+ create mode 100644 demo_steps/alpha_render.py
+ create mode 100644 tests/test_min_mode_v7.py
+
+diff --git a/RUN_DEMO.md b/RUN_DEMO.md
+index 8cb4150..ae4e853 100644
+--- a/RUN_DEMO.md
++++ b/RUN_DEMO.md
+@@ -116,10 +116,15 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb-min -
+   取色離深度斷層至少 6 px（`seam_ref_backoff_px`），並避開物件遮罩外擴 6 px（`seam_ref_mask_px`，SHARP 的深度斷層和顏色輪廓可能差 3–5 px）。
+   顏色從過濾前的原始細帶傳過去，所以 0° 過濾後留在物體內側的點也拿得到背景色；傳不到的點直接丟掉（`seam.n_unreached`），不再沿用原圖顏色。
+   `summary.txt` 的 `seam colour ref` 一行印 `ref_px`、`colour_ref_px`、`n_unreached`。
+-- v6（`demo-8gb-min` 預設）：
++- v6：
+   - A：細帶顏色改用 LaMa 生成的背景（遮掉物件外擴 6 px 和細帶，`--seam-color generated`），細帶點大小不超過旁邊 SHARP 背景點（`--seam-scale-mult 1.0 --seam-scale-match`）。
+   - B：刪掉兩種會變點狀拉絲的 SHARP 點（`--streak-remove`）：深度斷層間隙裡、或沿深度拉長跨過間隙的點，只刪 0° 被前面不透明點完全擋住的；以及整個足跡都在畫框外的點。`layered_report.json` 的 `streaks` 記數量，`streaks_removed.png` 是位置。
+-  - C：同一次跑出三個版本（`--compare-variants`）：`no_seam`（只補畫框外）、`A_only`、`A_B`。影片是 SHARP 加這三個並排；`coverage_gsplat.json` 的 `variants` 和 `summary.txt` 每個版本一行：±12° 低 alpha、0° 變動、深度斷層附近和畫框邊條的拉絲指標（`hf`＝灰階 Laplacian 平均，越低越平滑；`holes`＝alpha<0.5 的像素）。最終 .ply 是 `A_B`。
++  - C：同一次跑出三個版本（`--compare-variants`）：`no_seam`（只補畫框外）、`A_only`、`A_B`。影片是 SHARP 加這三個並排；`coverage_gsplat.json` 的 `variants` 和 `summary.txt` 每個版本一行：±12° 低 alpha、0° 變動、深度斷層附近和畫框邊條的拉絲指標（`hf`＝灰階 Laplacian 平均，越低越平滑；`holes`＝alpha<0.5 的像素）。最終 .ply 是 `A_B`（v7 起改成 `final`）。
++- v7（`demo-8gb-min` 預設）：細帶點只留在「沒有細帶點時軌道上（±4/8/12°）會破洞」的地方（`--seam-target`，`--no-seam-target` 回到 v6 全部細帶點）。
++  v6 筆電結果：A 與 A+B 的 +12° 邊條破洞都是 186，所以刪畫框外的點沒有開洞；no seam 多出的 113 px 是細帶點補的，但細帶點也在木塞上畫出深灰色勾狀色塊（那裡本來沒破洞）。
++  破洞用 numpy 算總不透明度（`demo_steps/alpha_render.py`，與 gsplat 一樣 EWA 投影加 0.3 px² 抗鋸齒，總 alpha 與混合順序無關），`layered_report.json` 的 `seam_target` 記留下幾個點。
++  比較版本多了 `B_only`（刪拉絲、不補細帶）和 `final`（B_only 加只在破洞的細帶點）；影片只放 SHARP 和 final；`.ply` 是 `final`。
++  `coverage_gsplat.json` 的 `hole_location` 與 `summary.txt` 的 `holes vs A_B` 一行：細帶補掉的破洞在畫框哪一邊、刪拉絲開了幾個洞、final 比 A_B 多幾個洞；`holes_closed_by_seam_yaw±12.png` 白＝細帶補的、紅＝final 沒補到的。
+ - 細帶占畫面超過 30%（`--seam-max-frac`，杯子照片斷層正確時是 21%）時，`layered_report.json` 的 `warnings` 會記一筆。
+ - 0° 不透出：細帶點只放在 SHARP 自己的點在前面累積不透明度 ≥ 0.998 的地方（`--seam-min-alpha`，含周圍 3 px），
+   `seam.zero_view_est` 是估計的 0° 受影響像素；`layer_A.border_soft_px` 是畫框邊 2 px 內 SHARP 半透明的像素
+@@ -130,7 +135,7 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb-min -
+   （`width_px`、`band_px`、`n_lifted`）、`coverage_gsplat.json` 的 `zero_view_diff`（0° 時和 SHARP 的差，應為 0）、`zero_view_diff.png`。
+ - 一鍵執行（筆電，Anaconda Prompt、`conda activate sharp`、cd 到 repo）：`scripts\run_min_cup.cmd`。
+   先設好 VS 2022 x64（依序試 Program Files 與 Program Files (x86) 下的 Community/Professional/Enterprise/BuildTools，找不到 `cl.exe` 就停）與 CUDA 12.6（找不到 `nvcc.exe` 就停）、`USE_HUB_KERNELS=NO`，
+-  再跑 pytest、複製 `outputs\teaser_cup_8gb_lama` 的場景快取、跑杯子到 `outputs\teaser_cup_8gb_min6`，
++  再跑 pytest、複製 `outputs\teaser_cup_8gb_lama` 的場景快取、跑杯子到 `outputs\teaser_cup_8gb_min7`，
+   最後只印精簡結果並存成 `summary.txt`。
+ - 限制：SHARP 輪廓半透明的地方不補點，所以 ±12° 時輪廓旁可能留幾個像素的細縫。細帶最寬 20 px，前後深度差很大（±12° 視差超過 20 px）的地方仍可能有細縫。
+ 
+diff --git a/demo_steps/alpha_render.py b/demo_steps/alpha_render.py
+new file mode 100644
+index 0000000..37d8c71
+--- /dev/null
++++ b/demo_steps/alpha_render.py
+@@ -0,0 +1,71 @@
++"""Total opacity of a Gaussian scene from a posed camera (v7), in numpy.
++
++gsplat's alpha = 1 - prod(1 - a_i) does not depend on the blending order, so it can be summed
++point by point: EWA-projected 2D Gaussians, gsplat's 0.3 px^2 anti-alias blur, 3-sigma cut-off.
++Used to find where the final scene leaves holes on the orbit, so seam points go only there.
++"""
++
++from __future__ import annotations
++
++import numpy as np
++
++from .geometry import dilate
++from .streaks import GSPLAT_AA, covariance
++
++
++def alpha_map(
++    means, scales, quats, opacities, K, width: int, height: int, w2c=None, max_r: int = 8, aa: float = GSPLAT_AA,
++    alpha_cap: float = 0.999, only=None,
++) -> np.ndarray:
++    """(H, W) accumulated alpha. only: optional (H, W) bool, pixels that matter (others come out 0)."""
++    m = np.asarray(means, dtype=np.float64)
++    cov = covariance(scales, quats)
++    if w2c is not None:
++        R = np.asarray(w2c, dtype=np.float64)[:3, :3]
++        m = m @ R.T + np.asarray(w2c, dtype=np.float64)[:3, 3]
++        cov = np.einsum("ij,njk,lk->nil", R, cov, R)
++    o = np.clip(np.asarray(opacities, dtype=np.float64), 0.0, 1.0)
++    ok = m[:, 2] > 1e-6
++    z = np.where(ok, m[:, 2], 1.0)
++    f, fy = float(K[0, 0]), float(K[1, 1])
++    u = f * m[:, 0] / z + K[0, 2]
++    v = fy * m[:, 1] / z + K[1, 2]
++    j00, j02 = f / z, -f * m[:, 0] / z**2
++    j11, j12 = fy / z, -fy * m[:, 1] / z**2
++    a = j00 * j00 * cov[:, 0, 0] + 2 * j00 * j02 * cov[:, 0, 2] + j02 * j02 * cov[:, 2, 2] + aa
++    c = j11 * j11 * cov[:, 1, 1] + 2 * j11 * j12 * cov[:, 1, 2] + j12 * j12 * cov[:, 2, 2] + aa
++    b = j00 * j11 * cov[:, 0, 1] + j00 * j12 * cov[:, 0, 2] + j02 * j11 * cov[:, 2, 1] + j02 * j12 * cov[:, 2, 2]
++    det = np.maximum(a * c - b * b, 1e-12)
++    ia, ib, ic = c / det, -b / det, a / det
++    lam = 0.5 * (a + c) + np.sqrt(0.25 * (a - c) ** 2 + b * b)
++    r = np.minimum(np.ceil(3.0 * np.sqrt(lam)), max_r).astype(np.int64)
++    ui, vi = np.floor(u).astype(np.int64), np.floor(v).astype(np.int64)
++    ok &= (ui + r + 1 >= 0) & (ui - r - 1 < width) & (vi + r + 1 >= 0) & (vi - r - 1 < height) & (o > 0)
++    if only is not None:
++        near = dilate(np.asarray(only, bool), max_r + 2)
++        inside = ok & (ui >= 0) & (ui < width) & (vi >= 0) & (vi < height)
++        keep_pt = np.zeros(len(ok), bool)
++        keep_pt[inside] = near[vi[inside], ui[inside]]
++        ok &= keep_pt | ~inside  # points centred outside the frame are kept (cheap: few)
++    log_t = np.zeros(height * width)
++    for rad in np.unique(r[ok]):
++        s = np.flatnonzero(ok & (r == rad))
++        for dy in range(-rad - 1, rad + 2):
++            py = vi[s] + dy
++            for dx in range(-rad - 1, rad + 2):
++                px = ui[s] + dx
++                inb = (px >= 0) & (px < width) & (py >= 0) & (py < height)
++                if not inb.any():
++                    continue
++                ss, pxs, pys = s[inb], px[inb], py[inb]
++                ddx, ddy = pxs - u[ss], pys - v[ss]
++                q = ia[ss] * ddx * ddx + 2 * ib[ss] * ddx * ddy + ic[ss] * ddy * ddy
++                hit = q <= 9.0
++                if not hit.any():
++                    continue
++                al = np.minimum(o[ss[hit]] * np.exp(-0.5 * q[hit]), alpha_cap)
++                np.add.at(log_t, pys[hit] * width + pxs[hit], np.log1p(-al))
++    out = 1.0 - np.exp(log_t).reshape(height, width)
++    if only is not None:
++        out = np.where(only, out, 0.0)
++    return out
+diff --git a/demo_steps/cli.py b/demo_steps/cli.py
+index 06f27a9..157aef3 100644
+--- a/demo_steps/cli.py
++++ b/demo_steps/cli.py
+@@ -49,6 +49,8 @@ _OPTS = [
+                  help="細帶點不大於旁邊 SHARP 背景點"),
+     click.option("--streak-remove/--no-streak-remove", default=False, show_default=True,
+                  help="刪掉移動後會變點狀拉絲的 SHARP 點（深度斷層間隙裡、或整顆在畫框外），0° 看得到的不刪"),
++    click.option("--seam-target/--no-seam-target", default=False, show_default=True,
++                 help="v7：細帶點只留在「沒有細帶時軌道上會破洞」的地方（不畫在已有內容上）"),
+     click.option("--compare-variants/--no-compare-variants", default=False, show_default=True,
+                  help="同一次跑出：只補畫框外 / +細帶 / +刪拉絲，三個版本並排比較"),
+     click.option("--outpaint-edge-guard/--no-outpaint-edge-guard", default=False, show_default=True,
+@@ -72,7 +74,7 @@ _OPTS = [
+ 
+ DEMO_KEYS = [
+     "bg_mode", "preset", "parse_mode", "vlm_model", "vlm_quant", "vlm_thinking", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
+-    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "seam_fill", "seam_jump_ratio", "seam_min_alpha", "seam_max_frac", "seam_color", "seam_scale_mult", "seam_scale_match", "streak_remove", "compare_variants", "outpaint_edge_guard", "gen_scale_mult", "outpaint_smooth_px", "outpaint_depth_bias", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
++    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "seam_fill", "seam_jump_ratio", "seam_min_alpha", "seam_max_frac", "seam_color", "seam_scale_mult", "seam_scale_match", "streak_remove", "seam_target", "compare_variants", "outpaint_edge_guard", "gen_scale_mult", "outpaint_smooth_px", "outpaint_depth_bias", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
+     "flux_guidance", "prefill", "gen_color_fix", "depth_prior",
+ ]
+ 
+@@ -108,6 +110,7 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
+         seam_scale_mult=d.get("seam_scale_mult"),
+         seam_scale_match=d.get("seam_scale_match", False),
+         streak_remove=d.get("streak_remove", False),
++        seam_target=d.get("seam_target", False),
+         compare_variants=d.get("compare_variants", False),
+         outpaint_edge_guard=d.get("outpaint_edge_guard", False),
+         gen_scale_mult=d.get("gen_scale_mult", 0.6),
+@@ -147,7 +150,7 @@ PRESETS = {
+                          remove_with="lama", shape_depth=False, far_field=False, cut_rubber_sheet=False, back_layer=False,
+                          edge_band=False, seam_fill=True, gen_scale_mult=1.5, outpaint_smooth_px=7, outpaint_depth_bias=0.02,
+                          outpaint_edge_guard=True, seam_color="generated", seam_scale_mult=1.0, seam_scale_match=True,
+-                         streak_remove=True, compare_variants=True),
++                         streak_remove=True, seam_target=True, compare_variants=True),
+ }
+ 
+ 
+diff --git a/demo_steps/core.py b/demo_steps/core.py
+index 7d38dcf..7f85fa3 100644
+--- a/demo_steps/core.py
++++ b/demo_steps/core.py
+@@ -94,6 +94,11 @@ class LayeredConfig:
+     streak_remove: bool = False
+     streak_gap_rel: float = 0.03
+     compare_variants: bool = False  # pipeline renders no seam / A (generated seam) / A+B (streaks removed)
++    # v7: keep a seam point only where the scene without seam points leaves a hole on the orbit
++    # (laptop v6: the full seam closed 113 border px at +12 deg but drew dark blobs over the corks)
++    seam_target: bool = False
++    seam_target_alpha: float = 0.5  # hole = accumulated alpha below this (as the coverage metric)
++    seam_target_dilate_px: int = 1  # ... grown by this much (gsplat samples pixel centres half a pixel off)
+     outpaint_edge_guard: bool = False  # shrink/drop margin splats that would show through soft SHARP edges at 0 deg
+     outpaint_depth_bias: float = 0.0
+     outpaint_smooth_px: int = 0  # box-smooth the outpaint depth (inverse depth) so the margin does not crack
+@@ -123,6 +128,7 @@ class LayeredResult:
+     images: dict = field(default_factory=dict)  # debug images / masks
+     keep: np.ndarray | None = None  # False: SHARP Gaussians removed as streaks (kept in `scene` for the variants)
+     groups: np.ndarray | None = None  # 0 SHARP, 1 seam, 2 outpaint, 3 other generated
++    final_keep: np.ndarray | None = None  # what the final scene renders (v7: seam points only in holes)
+ 
+ 
+ def _pixel_map(xyz: np.ndarray, K: np.ndarray, width: int, height: int) -> np.ndarray:
+@@ -491,12 +497,59 @@ def run_layered_core(
+     keep_all[:n_before] = alive
+     if cfg.streak_remove:
+         images["streaks_removed"] = _pixel_map(scene.means[:n_before][~alive], K, W, H)
+-    return LayeredResult(scene=scene, tags=tags, report=rep, images=images, keep=keep_all, groups=groups)
+-
+-
+-def variant_keep(groups: np.ndarray, keep: np.ndarray) -> dict:
+-    """Which Gaussians each comparison variant renders: outpaint only, + generated seam, + streak removal."""
+-    return {"no_seam": groups != 1, "A_only": np.ones(len(groups), bool), "A_B": np.asarray(keep, bool).copy()}
++    final_keep = keep_all.copy()
++    if cfg.seam_target and (groups == 1).any():
++        t1 = time.time()
++        sid = np.flatnonzero(groups == 1)
++        sel, rep["seam_target"] = seam_in_holes(
++            scene, keep_all & (groups != 1), sid, K, W, H, poses, rep["orbit_yaws"], cfg.seam_target_alpha, cfg.seam_target_dilate_px
++        )
++        final_keep[sid[~sel]] = False
++        rep["seam_target"]["seconds"] = round(time.time() - t1, 2)
++        images["seam_targeted"] = _pixel_map(scene.means[sid[sel]], K, W, H)
++    return LayeredResult(scene=scene, tags=tags, report=rep, images=images, keep=keep_all, groups=groups, final_keep=final_keep)
++
++
++def seam_in_holes(scene: SceneArrays, base: np.ndarray, seam_idx: np.ndarray, K, W: int, H: int, poses, yaws,
++                  alpha_thresh: float = 0.5, dilate_px: int = 1) -> tuple[np.ndarray, dict]:
++    """Which seam points land in a hole (alpha < alpha_thresh) of the `base` scene at any orbit pose."""
++    from .alpha_render import alpha_map
++
++    sel = np.zeros(len(seam_idx), bool)
++    rep = dict(n_seam=int(len(seam_idx)), hole_px={})
++    sm, ss, sq = scene.means[base], scene.scales[base], scene.quats[base]
++    so = scene.opacities[base]
++    for yaw, w2c in zip(yaws, poses):
++        uv, z = project(scene.means[seam_idx], K, w2c)
++        u, v = np.round(uv[:, 0]).astype(np.int64), np.round(uv[:, 1]).astype(np.int64)
++        inside = (z > 1e-6) & (u >= 0) & (u < W) & (v >= 0) & (v < H)
++        if not inside.any():
++            rep["hole_px"][f"{yaw:+.0f}"] = 0
++            continue
++        at = np.zeros((H, W), bool)
++        at[v[inside], u[inside]] = True
++        only = dilate(at, max(dilate_px, 0) + 1)
++        a = alpha_map(sm, ss, sq, so, K, W, H, w2c=w2c, only=only)
++        holes = only & (a < alpha_thresh)
++        rep["hole_px"][f"{yaw:+.0f}"] = int(holes.sum())
++        hd = dilate(holes, dilate_px) if dilate_px > 0 else holes
++        sel[inside] |= hd[v[inside], u[inside]]
++    rep["n_kept"] = int(sel.sum())
++    return sel, rep
++
++
++def variant_keep(groups: np.ndarray, keep: np.ndarray, final_keep: np.ndarray | None = None) -> dict:
++    """Which Gaussians each comparison variant renders.
++
++    no_seam: outpaint only (all SHARP); A_only: + generated seam; A_B: + streak removal;
++    B_only: streak removal, no seam; final (v7, with final_keep): B_only + the seam points that land in holes.
++    """
++    keep = np.asarray(keep, bool)
++    out = {"no_seam": groups != 1, "A_only": np.ones(len(groups), bool), "A_B": keep.copy()}
++    if final_keep is not None:
++        out["B_only"] = keep & (groups != 1)
++        out["final"] = np.asarray(final_keep, bool).copy()
++    return out
+ 
+ 
+ def _neighbour_sigma_px(scene: SceneArrays, alive: np.ndarray, ref: np.ndarray, band: np.ndarray, K, W: int, H: int, steps: int) -> np.ndarray:
+diff --git a/demo_steps/coverage.py b/demo_steps/coverage.py
+index 2229593..d30dc80 100644
+--- a/demo_steps/coverage.py
++++ b/demo_steps/coverage.py
+@@ -67,14 +67,50 @@ def band_metrics(rgb_u8: np.ndarray, alpha: np.ndarray, region: np.ndarray, thre
+     return dict(low_alpha=int((np.asarray(alpha)[r] < thresh).sum()), hf=round(float(lap[r].mean()), 2))
+ 
+ 
+-def variant_metrics(methods: dict, render, edges: np.ndarray | None, width_px: int, margins: dict, deg: float, height: int, width: int) -> dict:
++def border_width(margins: dict) -> int:
++    """Frame-border strip used by the metrics: widest outpaint margin + 8 px, at most 120."""
++    return min(max([int(v) for v in (margins or {}).values()] + [0]) + 8, 120)
++
++
++def hole_location(alphas: dict, margins: dict, deg: float, height: int, width: int, thresh: float = 0.5) -> dict:
++    """Where the seam's border holes are (v7). alphas[variant][yaw key] -> alpha map.
++
++    closed_by_seam: holes of B_only (streaks removed, no seam) that A_B (with the full seam) covers,
++    split by frame side; opened_by_streak_removal: holes of B_only that no_seam (all SHARP kept) did not
++    have; final_vs_A_B: holes the final scene has and A_B does not.
++    """
++    b = border_width(margins)
++    side = np.full((height, width), "interior", dtype=object)
++    side[:b, :] = "top"
++    side[-b:, :] = "bottom"
++    side[:, :b] = "left"
++    side[:, -b:] = "right"
++    out = {}
++    for yaw in (-deg, deg):
++        k = f"{yaw:+.0f}"
++        h = {n: np.asarray(a[k]) < thresh for n, a in alphas.items() if k in a}
++        row = {}
++        if "B_only" in h and "A_B" in h:
++            c = h["B_only"] & ~h["A_B"]
++            row["closed_by_seam"] = int(c.sum())
++            row["closed_by_seam_side"] = {s: int((c & (side == s)).sum()) for s in ("left", "right", "top", "bottom", "interior")}
++        if "B_only" in h and "no_seam" in h:
++            row["opened_by_streak_removal"] = int((h["B_only"] & ~h["no_seam"]).sum())
++        if "final" in h and "A_B" in h:
++            row["final_vs_A_B"] = int((h["final"] & ~h["A_B"]).sum())
++        out[k] = row
++    return out
++
++
++def variant_metrics(methods: dict, render, edges: np.ndarray | None, width_px: int, margins: dict, deg: float, height: int, width: int,
++                    alphas_out: dict | None = None) -> dict:
+     """Per variant (the first is the reference, SHARP): low alpha at +-deg, 0-deg change against the
+     reference, and band_metrics near the depth edges (edges dilated by 2 x band width, frame strip
+     excluded) and in the frame-border strip (widest outpaint margin + 8 px, at most 120). render(g, yaw) -> (rgb_u8, alpha)."""
+     from .geometry import dilate
+ 
+     edge_region = dilate(edges, 2 * max(int(width_px), 1)) if edges is not None and edges.any() else np.zeros((height, width), bool)
+-    b = min(max([int(v) for v in margins.values()] + [0]) + 8, 120)
++    b = border_width(margins)
+     border = np.zeros((height, width), bool)
+     border[:, :b] = True
+     border[:, -b:] = True
+@@ -90,6 +126,8 @@ def variant_metrics(methods: dict, render, edges: np.ndarray | None, width_px: i
+             k = f"{yaw:+.0f}"
+             rgb, a = render(g, yaw)
+             row["low_alpha"][k] = int((np.asarray(a) < 0.5).sum())
++            if alphas_out is not None:
++                alphas_out.setdefault(name, {})[k] = np.asarray(a)
+             row["edge"][k] = band_metrics(rgb, a, edge_region & ~border)
+             row["border"][k] = band_metrics(rgb, a, border)
+         res[name] = row
+diff --git a/demo_steps/layered_pipeline.py b/demo_steps/layered_pipeline.py
+index 3e63d17..fedec2b 100644
+--- a/demo_steps/layered_pipeline.py
++++ b/demo_steps/layered_pipeline.py
+@@ -224,7 +224,8 @@ def run_layered_completion(
+     else:
+         g_final = _from_arrays(g_in, res.scene, meta.color_space, device)
+     tags_out = res.tags
+-    removes = res.keep is not None and not res.keep.all()
++    final = res.final_keep if res.final_keep is not None else res.keep
++    removes = final is not None and not final.all()
+     wants_variants = cfg.compare_variants and variants_out is not None and res.groups is not None
+     if removes or wants_variants:
+         from cvpdl_utils import subset_gs
+@@ -233,11 +234,11 @@ def run_layered_completion(
+ 
+         g_all = g_final
+         if wants_variants:
+-            for name, k in variant_keep(res.groups, res.keep).items():
++            for name, k in variant_keep(res.groups, res.keep, res.final_keep if cfg.seam_target else None).items():
+                 variants_out[name] = subset_gs(g_all, torch.from_numpy(k).to(device))
+-        if removes:  # A+B: SHARP's streak Gaussians removed
+-            g_final = subset_gs(g_all, torch.from_numpy(res.keep).to(device))
+-            tags_out = res.tags[res.keep]
++        if removes:  # streak Gaussians removed (v6), seam points only in holes (v7)
++            g_final = subset_gs(g_all, torch.from_numpy(final).to(device))
++            tags_out = res.tags[final]
+     report = dict(res.report, layout=json.loads(layout_to_json(layout)), seconds_total=round(time.time() - t0, 2))
+     report["vram"] = dict(peak_gb=memlog.as_dict(), flux=flux.choice, gpu_events=slot.events)
+     report["tag_counts"] = {int(k): int(v) for k, v in zip(*np.unique(tags_out, return_counts=True))}
+diff --git a/run_unified_pipeline.py b/run_unified_pipeline.py
+index d0f8cf0..3bedac9 100644
+--- a/run_unified_pipeline.py
++++ b/run_unified_pipeline.py
+@@ -95,6 +95,7 @@ def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: d
+         result["variants"] = _variant_metrics(
+             {"SHARP": methods[names[0]], **variants}, renderer, intr, w, h, piv, grav, deg, layered_report, out_dir, device
+         )
++        result["hole_location"] = result["variants"].pop("_hole_location")
+     (out_dir / "coverage_gsplat.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+     LOGGER.info(
+         "gsplat 覆蓋率（alpha<0.5 的像素）：%s",
+@@ -114,10 +115,22 @@ def _variant_metrics(methods: dict, renderer, intr, w: int, h: int, piv, grav, d
+         rgb = (out.color[0].permute(1, 2, 0).clamp(0, 1) * 255.0).byte().cpu().numpy()
+         return rgb, out.alpha[0].squeeze().float().cpu().numpy()
+ 
++    from demo_steps.coverage import hole_location
++
+     edges_png = out_dir / "seam_edges.png"
+     edges = cv2.imread(str(edges_png), cv2.IMREAD_GRAYSCALE) > 127 if edges_png.exists() else None
+-    return variant_metrics(methods, render, edges, int((layered_report.get("seam") or {}).get("width_px") or 10),
+-                           layered_report.get("margins") or {}, deg, h, w)
++    alphas: dict = {}
++    res = variant_metrics(methods, render, edges, int((layered_report.get("seam") or {}).get("width_px") or 10),
++                          layered_report.get("margins") or {}, deg, h, w, alphas_out=alphas)
++    loc = hole_location(alphas, layered_report.get("margins") or {}, deg, h, w)
++    for k in loc:  # white: holes the full seam closed; red: holes the final scene still has and A+B does not
++        if "B_only" in alphas and "A_B" in alphas:
++            img = np.zeros((h, w, 3), np.uint8)
++            img[(alphas["B_only"][k] < 0.5) & ~(alphas["A_B"][k] < 0.5)] = 255
++            if "final" in alphas:
++                img[(alphas["final"][k] < 0.5) & ~(alphas["A_B"][k] < 0.5)] = (0, 0, 255)
++            cv2.imwrite(str(out_dir / f"holes_closed_by_seam_yaw{k}.png"), img)
++    return dict(res, _hole_location=loc)
+ 
+ 
+ @dataclass
+@@ -320,9 +333,12 @@ def run_unified_pipeline(
+             methods_vid[label] = g_final
+             order.append(label)
+         w2c_fn = None
+-        if variants:  # one video: SHARP and the three variants
+-            labels = {"no_seam": "no seam (outpaint only)", "A_only": "A: generated seam", "A_B": "A+B: streaks removed"}
+-            methods_vid = {"SHARP": g0, **{labels.get(k, k): g for k, g in variants.items()}}
++        if variants:  # v7: one video, SHARP and the final scene only (v6 showed all three variants)
++            if "final" in variants:
++                methods_vid = {"SHARP": g0, "final: outpaint + streaks removed + seam in holes": variants["final"]}
++            else:
++                labels = {"no_seam": "no seam (outpaint only)", "A_only": "A: generated seam", "A_B": "A+B: streaks removed"}
++                methods_vid = {"SHARP": g0, **{labels.get(k, k): g for k, g in variants.items()}}
+             order = list(methods_vid)
+         if layered_report is not None:
+             # diagnostic panel: only the generated points (tag 3), and the same gravity-axis path
+diff --git a/scripts/min_summary.py b/scripts/min_summary.py
+index 2bfbf50..0885d47 100644
+--- a/scripts/min_summary.py
++++ b/scripts/min_summary.py
+@@ -69,6 +69,18 @@ def build_summary(out: Path, pytest_rc: int, run_rc: int | None, pytest_log: Pat
+         lines.append(f"variant {name}: low_alpha -12/+12={la_.get('-12')}/{la_.get('+12')}, "
+                      f"0deg changed/max={zv_.get('changed_px')}/{zv_.get('max_abs')}, "
+                      f"edge hf={_f(e, 'hf')} holes={_f(e, 'low_alpha')}, border hf={_f(b, 'hf')} holes={_f(b, 'low_alpha')}")
++    st = rep.get("seam_target")
++    if st:
++        lines.append(f"seam target: kept {st.get('n_kept')}/{st.get('n_seam')} seam points (only where the scene without them has holes), "
++                     f"hole_px={st.get('hole_px')}")
++    hl = cov.get("hole_location") or {}
++    if hl:
++        def _h(k):
++            r = hl.get(k) or {}
++            sd = r.get("closed_by_seam_side") or {}
++            return (f"{k}: seam closes {r.get('closed_by_seam')} (" + " ".join(f"{s}={n}" for s, n in sd.items() if n) +
++                    f"), streak removal opens {r.get('opened_by_streak_removal')}, final misses {r.get('final_vs_A_B')}")
++        lines.append("holes vs A_B: " + "; ".join(_h(k) for k in ("-12", "+12")))
+     la = rep.get("layer_A")
+     if la:
+         lines.append(f"layer_A: n_lifted={la.get('n_lifted')}, border_soft_px={la.get('border_soft_px')}, "
+diff --git a/scripts/run_min_cup.cmd b/scripts/run_min_cup.cmd
+index c88cac9..09e6692 100644
+--- a/scripts/run_min_cup.cmd
++++ b/scripts/run_min_cup.cmd
+@@ -3,7 +3,7 @@ rem One-shot laptop run of --preset demo-8gb-min on the cup photo. Paste back on
+ rem Run in an Anaconda Prompt with the env active, from the repo folder:  scripts\run_min_cup.cmd
+ setlocal
+ cd /d "%~dp0.."
+-set "OUT=outputs\teaser_cup_8gb_min6"
++set "OUT=outputs\teaser_cup_8gb_min7"
+ set "CACHE=outputs\teaser_cup_8gb_lama\stage2_layered"
+ if not exist "%OUT%\stage2_layered" mkdir "%OUT%\stage2_layered"
+ 
+diff --git a/tests/test_min_mode_v7.py b/tests/test_min_mode_v7.py
+new file mode 100644
+index 0000000..f075e3b
+--- /dev/null
++++ b/tests/test_min_mode_v7.py
+@@ -0,0 +1,164 @@
++"""v7 (laptop v6 run, 2026-12-15): keep A+B's streak removal and hole coverage, lose the cork blobs.
++
++Laptop v6 at +12 deg, border-strip holes: no seam 299, A 186, A+B 186. A and A+B are equal, so
++removing off-frame Gaussians opens no holes; the 113 px are closed by seam points. The seam also
++draws dark blobs where nothing was missing. v7 keeps a seam point only where the scene without
++seam points has a hole somewhere on the orbit, and the pipeline reports where the holes are.
++"""
++
++import json
++import sys
++from pathlib import Path
++
++import numpy as np
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
++
++from demo_steps.alpha_render import alpha_map  # noqa: E402
++from demo_steps.camera_path import orbit_w2c  # noqa: E402
++from demo_steps.core import variant_keep  # noqa: E402
++from demo_steps.coverage import hole_location  # noqa: E402
++from demo_steps.geometry import intrinsics  # noqa: E402
++from test_min_mode import BOX, F, H, W  # noqa: E402
++from test_min_mode_v6 import DOWN, _render, _run_v6, _tiny  # noqa: E402
++
++TARGET = dict(seam_target=True)
++PIV = np.array([0.0, 0.0, 1.0])
++
++
++def test_alpha_map_matches_the_splat_renderer():
++    means, scales, quats, colors, opac, K, kinds, *_ = _tiny()
++    from test_min_mode_v6 import TH, TW
++
++    for yaw in (0.0, 12.0, -12.0):
++        w2c = None if yaw == 0.0 else orbit_w2c(np.array([0.0, 0.0, 1.0]), DOWN, yaw)
++        _, ref = _render(means, scales, quats, colors, opac, K, TW, TH, w2c)
++        a = alpha_map(means, scales, quats, opac, K, TW, TH, w2c=w2c)
++        assert np.abs(a - ref).max() < 1e-6
++
++
++def test_alpha_map_only_mask_gives_the_same_values_there():
++    means, scales, quats, colors, opac, K, kinds, *_ = _tiny()
++    from test_min_mode_v6 import TH, TW
++
++    only = np.zeros((TH, TW), bool)
++    only[10:20, 30:40] = True
++    w2c = orbit_w2c(np.array([0.0, 0.0, 1.0]), DOWN, 12.0)
++    full = alpha_map(means, scales, quats, opac, K, TW, TH, w2c=w2c)
++    part = alpha_map(means, scales, quats, opac, K, TW, TH, w2c=w2c, only=only)
++    assert np.allclose(part[only], full[only]) and (part[~only] == 0).all()
++
++
++def _holes(res, keep, yaw):
++    K = intrinsics(F, W, H)
++    s = res.scene
++    return alpha_map(s.means[keep], s.scales[keep], s.quats[keep], s.opacities[keep], K, W, H, w2c=orbit_w2c(PIV, DOWN, yaw)) < 0.5
++
++
++def test_final_closes_the_same_holes_as_the_full_seam():
++    res, *_ = _run_v6(cfg=TARGET, streaks=True)
++    v = variant_keep(res.groups, res.keep, res.final_keep)
++    assert list(v) == ["no_seam", "A_only", "A_B", "B_only", "final"]
++    for yaw in (-12.0, 12.0):
++        h_b, h_ab, h_fin = _holes(res, v["B_only"], yaw), _holes(res, v["A_B"], yaw), _holes(res, v["final"], yaw)
++        assert h_b.sum() > 300  # without seam points the cup's side opens a hole
++        assert (h_fin & ~h_ab).sum() == 0  # final misses no hole that the full seam closes
++        assert h_fin.sum() <= h_ab.sum()
++
++
++def test_final_drops_the_seam_points_that_fill_nothing():
++    res, *_ = _run_v6(cfg=TARGET)
++    seam = res.groups == 1
++    st = res.report["seam_target"]
++    assert 0 < st["n_kept"] < st["n_seam"] == seam.sum()
++    assert res.final_keep[seam].sum() == st["n_kept"]
++    # a horizontal orbit never uncovers what is behind the cup's top and bottom edges
++    K = intrinsics(F, W, H)
++    uv = res.scene.means[seam] @ K.T
++    u, v = uv[:, 0] / uv[:, 2], uv[:, 1] / uv[:, 2]
++    above_below = ((v < BOX[1]) | (v >= BOX[3])) & (u > BOX[0] + 25) & (u < BOX[2] - 25)
++    assert above_below.sum() > 0
++    assert not res.final_keep[np.flatnonzero(seam)[above_below]].any()
++
++
++def test_final_is_streak_free_and_keeps_everything_else():
++    res, n0, n_extra, _ = _run_v6(cfg=TARGET, streaks=True)
++    fk, g = res.final_keep, res.groups
++    assert not fk[n0:n0 + n_extra].any()  # streaks and off-frame splats stay removed
++    assert fk[:n0].all() and fk[g == 2].all()  # SHARP and the outpaint untouched
++    assert np.array_equal(fk & (g != 1), res.keep & (g != 1))
++
++
++def test_final_leaves_the_source_view_alone():
++    res, *_ = _run_v6(cfg=TARGET)
++    v = variant_keep(res.groups, res.keep, res.final_keep)
++    K = intrinsics(F, W, H)
++    s = res.scene
++    # the seam points it keeps sit behind opaque SHARP Gaussians at 0 deg
++    seam_k = v["final"] & (res.groups == 1)
++    front = v["final"] & (res.groups == 0)
++    a_front = alpha_map(s.means[front], s.scales[front], s.quats[front], s.opacities[front], K, W, H)
++    uv = s.means[seam_k] @ K.T
++    u = np.round(uv[:, 0] / uv[:, 2]).astype(int)
++    vv = np.round(uv[:, 1] / uv[:, 2]).astype(int)
++    assert a_front[vv, u].min() >= 0.99
++
++
++def test_without_seam_target_final_equals_a_b():
++    res, *_ = _run_v6(streaks=True)
++    assert np.array_equal(res.final_keep, res.keep) and "seam_target" not in res.report
++    assert list(variant_keep(res.groups, res.keep)) == ["no_seam", "A_only", "A_B"]
++
++
++def test_hole_location_counts_by_side():
++    h, w = 60, 100
++    ones = np.ones((h, w))
++    b_only = ones.copy()
++    b_only[20:30, :5] = 0.0  # left strip: closed by the seam
++    b_only[40, 50] = 0.0  # interior, also closed
++    no_seam = b_only.copy()
++    no_seam[40, 50] = 1.0  # ... but opened by streak removal
++    final = ones.copy()
++    final[25, 2] = 0.0  # one left pixel final still misses
++    alphas = {n: {"-12": ones, "+12": a} for n, a in dict(no_seam=no_seam, A_B=ones, B_only=b_only, final=final).items()}
++    loc = hole_location(alphas, {"left": 10, "right": 0}, 12.0, h, w)
++    r = loc["+12"]
++    assert r["closed_by_seam"] == 51 and r["closed_by_seam_side"]["left"] == 50 and r["closed_by_seam_side"]["interior"] == 1
++    assert r["opened_by_streak_removal"] == 1 and r["final_vs_A_B"] == 1
++    assert loc["-12"]["closed_by_seam"] == 0
++
++
++def test_summary_reports_seam_target_and_hole_location(tmp_path):
++    from min_summary import build_summary
++
++    st = tmp_path / "stage2_layered"
++    st.mkdir()
++    var = {"low_alpha": {"-12": 1, "+12": 2}, "zero_view": {"changed_px": 3, "max_abs": 4},
++           "edge": {"-12": {"hf": 1.5, "low_alpha": 5}, "+12": {"hf": 2.5, "low_alpha": 6}},
++           "border": {"-12": {"hf": 3.5, "low_alpha": 7}, "+12": {"hf": 4.5, "low_alpha": 8}}}
++    loc = {k: {"closed_by_seam": 113, "closed_by_seam_side": {"left": 0, "right": 100, "top": 0, "bottom": 13, "interior": 0},
++               "opened_by_streak_removal": 0, "final_vs_A_B": 2} for k in ("-12", "+12")}
++    cov = {"SHARP": {"-12": {"low_alpha_px": 8000}, "+12": {"low_alpha_px": 4000}},
++           "ours": {"-12": {"low_alpha_px": 500}, "+12": {"low_alpha_px": 150}},
++           "zero_view_diff": {"changed_px": 200, "max_abs": 13},
++           "variants": {n: var for n in ("SHARP", "no_seam", "A_only", "A_B", "B_only", "final")},
++           "hole_location": loc}
++    (st / "coverage_gsplat.json").write_text(json.dumps(cov))
++    (st / "layered_report.json").write_text(json.dumps(dict(seam_target=dict(n_seam=900, n_kept=120, hole_px={"+12": 40}))))
++    text = build_summary(tmp_path, 0, 0, tmp_path / "p.txt", tmp_path / "r.log")
++    lines = text.splitlines()
++    assert sum(ln.startswith("variant final:") for ln in lines) == 1
++    assert sum(ln.startswith("variant B_only:") for ln in lines) == 1
++    assert "kept 120/900" in text
++    hl = [ln for ln in lines if ln.startswith("holes vs A_B:")]
++    assert len(hl) == 1 and "seam closes 113" in hl[0] and "right=100" in hl[0] and "streak removal opens 0" in hl[0]
++    assert len(lines) <= 20
++
++
++def test_preset_turns_on_seam_target():
++    from test_cli_preset import _run
++
++    cfg = _run(["--preset", "demo-8gb-min"])["cfg"]
++    assert cfg.seam_target and cfg.streak_remove and cfg.compare_variants and cfg.seam_fill
++    assert not _run(["--preset", "demo-8gb-min", "--no-seam-target"])["cfg"].seam_target
+-- 
+2.43.0
+

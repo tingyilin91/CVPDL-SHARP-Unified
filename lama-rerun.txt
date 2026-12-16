@@ -1,0 +1,420 @@
+From ae589481fd5a2dc6c480b2b2c8ddd7590bf7bdab Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 18:03:43 +0000
+Subject: [PATCH] demo-steps: LaMa object removal, whole-mask back layer,
+ gsplat coverage map
+
+Laptop rerun after the hole fix: FLUX Fill (full strength) painted a new vase where the cup
+was, and the back layer was lifted only on the reveal check's 6-pose grid, so it rendered as
+stripes; the z-buffer hole map read ~0 while gsplat showed streaks.
+
+- --remove-with flux|lama: layer B (object removed) from LaMa; FLUX keeps outpaint only.
+  demo-8gb preset defaults to lama
+- --lift-whole-mask (default): lift every pixel of the B mask, as SHARP_DEMO does
+- gsplat alpha at the +-orbit ends for SHARP and ours: coverage_*.png, coverage_gsplat.json
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RUN_DEMO.md                    |  9 +++-
+ demo_steps/cli.py              | 11 ++++-
+ demo_steps/core.py             | 18 ++++++--
+ demo_steps/coverage.py         | 25 +++++++++++
+ demo_steps/layered_pipeline.py | 13 +++++-
+ run_unified_pipeline.py        | 47 ++++++++++++++++++-
+ tests/test_cli_preset.py       |  6 +++
+ tests/test_holes.py            |  2 +-
+ tests/test_lama_removal.py     | 82 ++++++++++++++++++++++++++++++++++
+ 9 files changed, 202 insertions(+), 11 deletions(-)
+ create mode 100644 demo_steps/coverage.py
+ create mode 100644 tests/test_lama_removal.py
+
+diff --git a/RUN_DEMO.md b/RUN_DEMO.md
+index 0194bbd..3e8bc4c 100644
+--- a/RUN_DEMO.md
++++ b/RUN_DEMO.md
+@@ -61,7 +61,7 @@ Qwen3.5 需要很新的 transformers；若載入失敗，改裝 `pip install git
+ ```powershell
+ python -m pytest tests -q
+ ```
+-應該是 61 passed。
++應該是 67 passed。
+ 
+ ## 4. 單張圖片
+ ```powershell
+@@ -71,7 +71,8 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb -o ou
+ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo -o outputs\photo_demo
+ ```
+ - `--preset demo` = `--no-fg --bg-mode layered --orbit-deg 12 --demo-yaw-range 12`
+-- `--preset demo-8gb` 另加 `--vlm-quant 4bit --flux-max-side 768`（明確給的參數優先）
++- `--preset demo-8gb` 另加 `--vlm-quant 4bit --flux-max-side 768 --remove-with lama`（明確給的參數優先）。
++  移除物件（B 版）用 LaMa，FLUX 只補畫框外：筆電上 FLUX 在杯子的位置畫出新的花瓶。
+ - 兩者都會在第 2 步前把 SHARP 移回 CPU（`--keep-sharp` 可關），同一時間 GPU 上只有一個大模型。
+ - FLUX 主體 `--flux-quant auto` 依載入時的剩餘顯存挑：bf16 → Q8_0 → Q5_K_S → Q4_K_S → Q3_K_S；
+   8 GB 筆電在 768 邊長下多半會挑 Q3_K_S。想試 Q4：`--flux-quant Q4_K_S`（放不下時會改成逐層 offload，很慢）。
+@@ -91,6 +92,8 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo -o output
+ - `rubber_cut.png`：第 5 步切開的點在原圖的位置。
+ - `edge_band.png`：物件遮罩以外、深度斷層近側會被補背景的帶狀區域；`inpaint_B_mask.png` 是實際交給 FLUX 的遮罩。
+ - `layered_report.json`：`layer_B.n_lifted` 應等於 `revealed_px`、`n_dedup_dropped` 應為 0；`edge_band` 有帶寬與露出像素數。
++- `coverage_SHARP_yaw±12.png`、`coverage_ours_yaw±12.png`、`coverage_gsplat.json`：用 gsplat 實際渲染兩端的
++  alpha（黑 = 沒畫到），`low_alpha_px` 是 alpha<0.5 的像素數。比 `holes_yaw*.png` 可信。
+ - 影片多一欄 **filled only (tag 3)**：只畫生成的點，看補層到底補在哪裡。影片也改成沿第 6 步預測用的同一條重力軸路徑。
+ 
+ Windows 注意：NVIDIA 驅動可能在顯存不夠時偷用系統記憶體（工作管理員的「共用 GPU 記憶體」上升），
+@@ -106,6 +109,8 @@ Windows 注意：NVIDIA 驅動可能在顯存不夠時偷用系統記憶體（
+ | `--no-cut-rubber-sheet` | 不切橡皮膜 |
+ | `--no-back-layer` / `--no-outpaint` | 不補物體背後 / 畫框外 |
+ | `--dedup-generated` | 生成點和 SHARP 點做 3% 去重（舊行為，會在物體邊緣破洞） |
++| `--remove-with flux` | 移除物件也用 FLUX（16 GB `--preset demo` 的預設） |
++| `--lift-revealed-only` | 只在預測會露出的像素放點（舊行為，會出現條紋） |
+ | `--no-edge-band` | 只補物件遮罩背後（舊行為） |
+ | `--flux-seeds 0` | 只跑一個種子（省一半第 7 步時間） |
+ | `--no-gen-color-fix`、`--no-depth-prior`、`--prefill telea` | 對應的小步驟 |
+diff --git a/demo_steps/cli.py b/demo_steps/cli.py
+index 3208014..381601d 100644
+--- a/demo_steps/cli.py
++++ b/demo_steps/cli.py
+@@ -30,6 +30,10 @@ _OPTS = [
+     click.option("--cut-rubber-sheet/--no-cut-rubber-sheet", default=True, show_default=True, help="第 5 步"),
+     click.option("--back-layer/--no-back-layer", default=True, show_default=True, help="第 6-8 步：物體背後（B 版）"),
+     click.option("--outpaint/--no-outpaint", default=True, show_default=True, help="第 6-8 步：畫框外（A 版）"),
++    click.option("--remove-with", type=click.Choice(["flux", "lama"]), default="flux", show_default=True,
++                 help="第 7 步 B 版（移除物件後的背景）用 FLUX 或 LaMa；畫框外 A 版一律 FLUX"),
++    click.option("--lift-whole-mask/--lift-revealed-only", default=True, show_default=True,
++                 help="第 8 步：物件背後整片都放點（demo 做法），或只放在預測會露出的像素"),
+     click.option("--edge-band/--no-edge-band", default=True, show_default=True, help="第 6 步：非物件的深度斷層後方也補（不只物件遮罩）"),
+     click.option("--dedup-generated/--no-dedup-generated", default=False, show_default=True,
+                  help="第 8 步：生成點和 SHARP 點做 3%% 去重（消融用；開了會在邊緣破洞）"),
+@@ -48,7 +52,7 @@ _OPTS = [
+ 
+ DEMO_KEYS = [
+     "bg_mode", "preset", "parse_mode", "vlm_model", "vlm_quant", "vlm_thinking", "sam_model", "reparse", "shape_depth", "far_field", "far_factor",
+-    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
++    "orbit_axis", "orbit_deg", "cut_rubber_sheet", "back_layer", "outpaint", "edge_band", "dedup_generated", "remove_with", "lift_whole_mask", "flux_seeds", "flux_model", "flux_quant", "flux_max_side", "offload_sharp", "flux_steps",
+     "flux_guidance", "prefill", "gen_color_fix", "depth_prior",
+ ]
+ 
+@@ -74,6 +78,8 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
+         outpaint=d["outpaint"],
+         edge_band=d.get("edge_band", True),
+         dedup_generated=d.get("dedup_generated", False),
++        remove_with=d.get("remove_with", "flux"),
++        lift_whole_mask=d.get("lift_whole_mask", True),
+         seeds=tuple(int(s) for s in str(d["flux_seeds"]).split(",") if s.strip()),
+         gen_color_fix=d["gen_color_fix"],
+     )
+@@ -99,7 +105,8 @@ def build_configs(d: dict) -> tuple[LayeredConfig, DemoModelConfig]:
+ PRESETS = {
+     "demo": dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0),
+     "demo-8gb": dict(enable_fg=False, bg_mode="layered", orbit_deg=12.0, demo_yaw_range=12.0,
+-                     vlm_quant="4bit", vlm_thinking=False, flux_quant="auto", flux_max_side=768, offload_sharp=True),
++                     vlm_quant="4bit", vlm_thinking=False, flux_quant="auto", flux_max_side=768, offload_sharp=True,
++                     remove_with="lama"),
+ }
+ 
+ 
+diff --git a/demo_steps/core.py b/demo_steps/core.py
+index a03a09d..2725f16 100644
+--- a/demo_steps/core.py
++++ b/demo_steps/core.py
+@@ -60,6 +60,12 @@ class LayeredConfig:
+     edge_band: bool = True  # also fill disocclusions at depth edges outside "object" masks
+     edge_band_max_px: int = 48
+     diag_holes: bool = True  # hole maps at the end poses (cheap z-buffer, not gsplat)
++    # Layer B (object removed): "flux" or "lama". FLUX Fill at full strength ignores the LaMa base and
++    # painted a new object of the mask's shape on the laptop run; LaMa only removes.
++    remove_with: str = "flux"
++    # Lift every pixel of the B mask (as SHARP_DEMO does), not only the pixels the 6-pose reveal check
++    # sampled; the sampled set came out as a grid and rendered as stripes.
++    lift_whole_mask: bool = True
+ 
+ 
+ @dataclass
+@@ -222,6 +228,7 @@ def run_layered_core(
+     tags: np.ndarray | None = None,
+     prior_fn: PriorFn | None = None,
+     dedup_fn: DedupFn | None = None,
++    remover: CanvasCompleter | None = None,
+ ) -> LayeredResult:
+     cfg = cfg or LayeredConfig()
+     dedup_fn = dedup_fn or grid_dedup
+@@ -293,16 +300,19 @@ def run_layered_core(
+     edges = "; ".join(f"{k}: {v}" for k, v in layout.edges.items() if v)
+     prompt_a = prompt + (f". Beyond the frame: {edges}" if edges else "")
+     n_before = len(scene.means)
++    b_by = remover if remover is not None else completer
+     if completer is not None:
+-        wanted = ([prompt] if revealed.any() else []) + ([prompt_a] if any(margins.values()) else [])
++        wanted = ([prompt] if revealed.any() and remover is None else []) + ([prompt_a] if any(margins.values()) else [])
+         if wanted:
+             completer.prepare(list(dict.fromkeys(wanted)))
+-    if completer is not None and revealed.any():
++    if b_by is not None and revealed.any():
+         mask_b = obj | dilate(revealed & band, 2)  # objects removed + the uncovered strip behind other edges
+         images["inpaint_B_mask"] = mask_b
+-        img_b, info_b = completer.complete(rgb_u8, mask_b, prompt)
++        img_b, info_b = b_by.complete(rgb_u8, mask_b, prompt)
++        info_b = dict(info_b, removed_with="remover" if remover is not None else "flux")
+         images["inpaint_B_object_removed"] = img_b
+-        gb = lift_pixels(img_b, back_depth, revealed, K, scale_mult=cfg.gen_scale_mult)
++        lift_b = mask_b if cfg.lift_whole_mask else revealed
++        gb = lift_pixels(img_b, back_depth, lift_b, K, scale_mult=cfg.gen_scale_mult)
+         keep = dedup_fn(scene.means, gb["means"], min_dist) if cfg.dedup_generated else np.ones(len(gb["means"]), bool)
+         tags = _append(scene, tags, _subset(gb, keep), TAG_GENERATED)
+         rep["layer_B"] = dict(info_b, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()))
+diff --git a/demo_steps/coverage.py b/demo_steps/coverage.py
+new file mode 100644
+index 0000000..5a0b819
+--- /dev/null
++++ b/demo_steps/coverage.py
+@@ -0,0 +1,25 @@
++"""Coverage of the rendered novel views (diagnostic).
++
++The z-buffer hole maps splat each point as a small square and report almost no holes even when
++gsplat renders streaks, so the pipeline also renders gsplat alpha at the end poses and summarises
++it here (numpy only, testable on CPU).
++"""
++
++from __future__ import annotations
++
++import numpy as np
++
++
++def coverage_report(alpha_maps: dict[str, np.ndarray], thresh: float = 0.5) -> tuple[dict, dict]:
++    """alpha_maps: name -> (H, W) accumulated alpha in [0, 1].
++
++    Returns (report, images): per name the count and fraction of pixels with alpha < thresh, and the
++    alpha map as uint8 (black = nothing rendered there).
++    """
++    rep, imgs = {}, {}
++    for name, a in alpha_maps.items():
++        a = np.clip(np.nan_to_num(np.asarray(a, dtype=np.float64), nan=0.0), 0.0, 1.0)
++        low = a < thresh
++        rep[name] = dict(low_alpha_px=int(low.sum()), low_alpha_frac=float(low.mean()), mean_alpha=float(a.mean()))
++        imgs[name] = np.round(a * 255).astype(np.uint8)
++    return rep, imgs
+diff --git a/demo_steps/layered_pipeline.py b/demo_steps/layered_pipeline.py
+index 796ba82..4c1c642 100644
+--- a/demo_steps/layered_pipeline.py
++++ b/demo_steps/layered_pipeline.py
+@@ -163,6 +163,16 @@ def run_layered_completion(
+                 return flux(rgb, mask, prompt, seed)
+ 
+     completer = CanvasCompleter(backend=_FluxOnSlot(), seeds=cfg.seeds, prefill=make_prefill(mcfg.prefill), color_fix=cfg.gen_color_fix)
++    remover = None
++    if cfg.remove_with == "lama":
++        lama_fill = make_prefill("lama")  # falls back to OpenCV Telea (with a warning) if LaMa is not installed
++
++        def _lama(rgb, mask, prompt, seed):
++            slot.release()  # LaMa loads and frees itself; keep nothing else on the GPU meanwhile
++            with memlog.step("step7_lama_remove"):
++                return lama_fill(rgb, mask)
++
++        remover = CanvasCompleter(backend=_lama, seeds=(0,), prefill=None, color_fix=cfg.gen_color_fix)
+     prior_fn = None
+     if mcfg.depth_prior:
+         prior = DepthAnythingPrior(mcfg.depth_prior_model)
+@@ -178,7 +188,8 @@ def run_layered_completion(
+ 
+     try:
+         res = run_layered_core(
+-            sc, rgb0, layout, masks, completer, pivot.detach().cpu().numpy().astype(np.float64), gravity, cfg, tags, prior_fn=prior_fn, dedup_fn=dedup_fn
++            sc, rgb0, layout, masks, completer, pivot.detach().cpu().numpy().astype(np.float64), gravity, cfg, tags, prior_fn=prior_fn, dedup_fn=dedup_fn,
++            remover=remover,
+         )
+     finally:
+         slot.release()
+diff --git a/run_unified_pipeline.py b/run_unified_pipeline.py
+index 49f5b10..7fff7fe 100644
+--- a/run_unified_pipeline.py
++++ b/run_unified_pipeline.py
+@@ -43,6 +43,43 @@ from demo_steps.layered_pipeline import DemoModelConfig, run_layered_completion
+ LOGGER = logging.getLogger(__name__)
+ 
+ 
++
++@torch.no_grad()
++def _gsplat_coverage(methods: dict, meta, pivot: torch.Tensor, layered_report: dict, out_dir: Path) -> dict:
++    """gsplat alpha at the two ends of the planned path (black = nothing rendered).
++
++    The z-buffer hole maps in layered_report miss thin or sparse coverage that gsplat shows as streaks.
++    Writes coverage_{method}_yaw{+-deg}.png and coverage_gsplat.json.
++    """
++    from sharp.utils import gsplat
++
++    from cvpdl_utils import build_intrinsics
++    from demo_steps.camera_path import video_w2c
++    from demo_steps.coverage import coverage_report
++
++    device = pivot.device
++    (w, h) = meta.resolution_px
++    intr = build_intrinsics(float(meta.focal_length_px), w, h, device)
++    renderer = gsplat.GSplatRenderer(color_space=meta.color_space)
++    deg = float(layered_report.get("config", {}).get("orbit_deg", 12.0))
++    piv = pivot.detach().cpu().numpy().astype(np.float64)
++    grav = np.asarray(layered_report.get("gravity", [0.0, 1.0, 0.0]), dtype=np.float64)
++    result = {}
++    out_dir.mkdir(parents=True, exist_ok=True)
++    for name, g in methods.items():
++        alphas = {}
++        for yaw in (-deg, deg):
++            w2c = torch.as_tensor(video_w2c(piv, grav, yaw), dtype=torch.float32, device=device)
++            out = renderer(g, extrinsics=w2c[None], intrinsics=intr[None], image_width=w, image_height=h)
++            alphas[f"{yaw:+.0f}"] = out.alpha[0].squeeze().float().cpu().numpy()
++        rep, imgs = coverage_report(alphas)
++        for k, img in imgs.items():
++            cv2.imwrite(str(out_dir / f"coverage_{name}_yaw{k}.png"), img)
++        result[name] = rep
++    (out_dir / "coverage_gsplat.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
++    LOGGER.info("gsplat 覆蓋率（alpha<0.5 的像素）：%s", {m: {k: v["low_alpha_px"] for k, v in r.items()} for m, r in result.items()})
++    return result
++
+ @dataclass
+ class UnifiedPipelineResult:
+     g0: Gaussians3D
+@@ -235,7 +272,8 @@ def run_unified_pipeline(
+             methods_vid["+FG (Zero123++)"] = fg_res.g_fg
+             order.append("+FG (Zero123++)")
+         if enable_bg:
+-            tag = "layered FLUX" if bg_mode == "layered" else inpaint_backend
++            rm = (layered_cfg or LayeredConfig()).remove_with
++            tag = ("layered LaMa+FLUX" if rm == "lama" else "layered FLUX") if bg_mode == "layered" else inpaint_backend
+             label = f"+FG+BG ({tag})" if enable_fg else f"+BG ({tag})"
+             methods_vid[label] = g_final
+             order.append(label)
+@@ -268,11 +306,18 @@ def run_unified_pipeline(
+         )
+         timings["render_video"] = round(time.time() - t_vid, 2)
+ 
++    coverage = None
++    if layered_report is not None:
++        coverage = _gsplat_coverage(
++            {"SHARP": g0, "ours": g_final}, meta, pivot, layered_report, output_dir / "stage2_layered"
++        )
++
+     timings["total"] = round(time.time() - t_all, 2)
+     report = {
+         "stem": stem,
+         "enable_fg": enable_fg,
+         "enable_bg": enable_bg,
++        "gsplat_coverage": coverage,
+         "bg_mode": bg_mode if enable_bg else None,
+         "inpaint_backend": inpaint_backend if (enable_bg and bg_mode == "recursive") else ("flux" if enable_bg else None),
+         "view_mode": view_mode,
+diff --git a/tests/test_cli_preset.py b/tests/test_cli_preset.py
+index aa01c40..fba4a57 100644
+--- a/tests/test_cli_preset.py
++++ b/tests/test_cli_preset.py
+@@ -54,3 +54,9 @@ def test_hole_fix_defaults_and_ablation_switches():
+     assert s["cfg"].dedup_generated is False and s["cfg"].edge_band is True
+     s = _run(["--preset", "demo-8gb", "--dedup-generated", "--no-edge-band"])
+     assert s["cfg"].dedup_generated is True and s["cfg"].edge_band is False
++
++
++def test_8gb_removes_objects_with_lama():
++    assert _run(["--preset", "demo-8gb"])["cfg"].remove_with == "lama"
++    assert _run(["--preset", "demo"])["cfg"].remove_with == "flux"
++    assert _run(["--preset", "demo-8gb", "--remove-with", "flux"])["cfg"].remove_with == "flux"
+diff --git a/tests/test_holes.py b/tests/test_holes.py
+index f503cc4..e729abf 100644
+--- a/tests/test_holes.py
++++ b/tests/test_holes.py
+@@ -72,7 +72,7 @@ def _interior_holes(scene, K, pivot, cfg):
+ def test_back_layer_is_not_deduped_by_default():
+     res, K, pivot, cfg = _run(1.0, 1.2)  # object close to the wall: the laptop's cup in front of corks
+     assert res.report["layer_B"]["n_dedup_dropped"] == 0
+-    assert res.report["layer_B"]["n_lifted"] == res.report["revealed_px"]
++    assert res.report["layer_B"]["n_lifted"] == int(res.images["inpaint_B_mask"].sum())  # whole mask, none dropped
+     assert _interior_holes(res.scene, K, pivot, cfg) == [0, 0]
+ 
+ 
+diff --git a/tests/test_lama_removal.py b/tests/test_lama_removal.py
+new file mode 100644
+index 0000000..2402b5f
+--- /dev/null
++++ b/tests/test_lama_removal.py
+@@ -0,0 +1,82 @@
++"""Laptop rerun 2026-12-15: FLUX Fill at full strength painted a new vase where the cup was, and
++the back layer was lifted only on the reveal check's 6-pose grid, so it rendered as stripes.
++
++- layer B (object removed) can come from a separate remover (LaMa) while FLUX keeps outpaint
++- every pixel behind the object is lifted, not only the sampled reveal pixels
++- coverage_report summarises gsplat alpha maps (the z-buffer hole map missed the streaks)
++"""
++
++import numpy as np
++
++from demo_steps.canvas_inpaint import CanvasCompleter
++from demo_steps.core import LayeredConfig, grid_dedup, run_layered_core
++from demo_steps.coverage import coverage_report
++
++from test_core_smoke import H, W, _fake_flux, _fake_sharp_scene
++
++
++class _Recorder:
++    def __init__(self, fill):
++        self.calls, self.fill = [], fill
++
++    def prepare(self, prompts):
++        self.calls.append(("prepare", tuple(prompts)))
++
++    def __call__(self, rgb, mask, prompt, seed):
++        self.calls.append(("gen", prompt))
++        out = rgb.copy()
++        out[mask] = self.fill
++        return out
++
++
++def _run(remover=True, **cfg_kw):
++    scene, layout, masks = _fake_sharp_scene()
++    rgb = np.full((H, W, 3), 90, np.uint8)
++    flux = _Recorder((90, 90, 90))
++    lama = _Recorder((10, 200, 10))
++    completer = CanvasCompleter(backend=flux, seeds=(0,), prefill=None, color_fix=False)
++    rem = CanvasCompleter(backend=lama, seeds=(0,), prefill=None, color_fix=False) if remover else None
++    res = run_layered_core(scene, rgb, layout, masks, completer, np.array([0.0, 0.0, 1.8]), gravity=None,
++                           cfg=LayeredConfig(**cfg_kw), dedup_fn=grid_dedup, remover=rem)
++    return res, flux, lama
++
++
++def test_remover_fills_the_object_layer_and_flux_only_outpaints():
++    res, flux, lama = _run()
++    img_b = res.images["inpaint_B_object_removed"]
++    mask_b = res.images["inpaint_B_mask"]
++    assert (img_b[mask_b] == (10, 200, 10)).all()
++    assert [k for k, _ in lama.calls] == ["gen"]
++    gens = [p for k, p in flux.calls if k == "gen"]
++    assert len(gens) == 1  # outpaint only
++    assert flux.calls[0][0] == "prepare" and flux.calls[0][1] == tuple(gens)
++    assert res.report["layer_B"]["removed_with"] == "remover"
++
++
++def test_without_remover_flux_does_both():
++    res, flux, _ = _run(remover=False)
++    assert len([p for k, p in flux.calls if k == "gen"]) == 2
++    assert res.report["layer_B"]["removed_with"] == "flux"
++
++
++def test_back_layer_lifted_on_every_masked_pixel():
++    res, *_ = _run()
++    rep = res.report
++    mask_b = res.images["inpaint_B_mask"]
++    assert rep["layer_B"]["n_lifted"] == int(mask_b.sum())
++    assert rep["layer_B"]["n_lifted"] > rep["revealed_px"]  # not just the sampled reveal pixels
++
++
++def test_reveal_only_lifting_kept_for_ablation():
++    res, *_ = _run(lift_whole_mask=False)
++    assert res.report["layer_B"]["n_lifted"] == res.report["revealed_px"]
++
++
++def test_coverage_report_counts_low_alpha():
++    a = np.ones((10, 20))
++    a[2:4, 5:9] = 0.2  # 8 px streak
++    b = np.ones((10, 20))
++    rep, maps = coverage_report({"-12": a, "+12": b}, thresh=0.5)
++    assert rep["-12"]["low_alpha_px"] == 8 and rep["+12"]["low_alpha_px"] == 0
++    assert abs(rep["-12"]["low_alpha_frac"] - 8 / 200) < 1e-9
++    assert maps["-12"].dtype == np.uint8 and maps["-12"][2, 5] == round(0.2 * 255)
+-- 
+2.43.0
+

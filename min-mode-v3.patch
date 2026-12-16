@@ -1,0 +1,315 @@
+From 599abd371deb536b884993809dcbe34dbb508c81 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 19:14:14 +0000
+Subject: [PATCH] demo-8gb-min: denoised edge detection, per-edge band width,
+ fail-fast laptop script
+
+- seam_band runs on a 5x5 median-filtered depth; edges need line support (>=15 candidates in 9x9),
+  so single back splats and depth noise no longer become edges (laptop v2: band 43% of the image)
+- band width per edge from its own parallax (+2 px, 10..20), measured from the edge itself
+- debug images: seam_edges.png, seam_depth_mm.png (16-bit depth)
+- run_min_cup.cmd: no parenthesised blocks around (x86) paths; tries VS 2022 vcvars64 paths in order,
+  stops with a clear message if cl.exe or nvcc.exe is missing; output outputs/teaser_cup_8gb_min3
+- tests: laptop-size cup scene (slope + cylinder + cork, noise and back splats) keeps band at ~5.5%,
+  per-edge width (90 passed)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ RUN_DEMO.md               | 15 +++++----
+ demo_steps/core.py        |  6 +++-
+ demo_steps/seam_fill.py   | 69 ++++++++++++++++++++++++++++-----------
+ scripts/run_min_cup.cmd   | 40 ++++++++++++++++-------
+ tests/test_min_mode_v2.py | 40 +++++++++++++++++++++++
+ 5 files changed, 133 insertions(+), 37 deletions(-)
+
+diff --git a/RUN_DEMO.md b/RUN_DEMO.md
+index afe13ca..7dcdd8e 100644
+--- a/RUN_DEMO.md
++++ b/RUN_DEMO.md
+@@ -62,7 +62,7 @@ Qwen3.5 需要很新的 transformers；若載入失敗，改裝 `pip install git
+ ```powershell
+ python -m pytest tests -q
+ ```
+-應該是 88 passed。
++應該是 90 passed。
+ 
+ ## 4. 單張圖片
+ ```powershell
+@@ -105,8 +105,10 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb-min -
+   1. 畫框外：FLUX 只補邊框外一圈，深度在 inverse depth 上平滑（`--outpaint-smooth-px 7`）並往後推 2%（`--outpaint-depth-bias 0.02`）。
+   2. 深度斷層：只在斷層的近側畫 10–20 px 的細帶（寬度依 ±12° 的視差決定），LaMa 只補這條帶，
+      深度取附近背景平滑後再往後推 2%，所以 0° 時被 SHARP 的前景擋住。不移除整個物件。
+-- 斷層只認真正的跳變：3×3 視窗內深度比 > 1.1（`--seam-jump-ratio`），而且 inverse depth 在那裡彎折；
+-  平面和斜面（例如桌面）的 inverse depth 是線性的，不會被當成斷層。細帶最多離斷層 20 px。
++- 斷層只認真正的跳變：先對深度做 5×5 中位數濾波（去掉從後面透出的單顆點），再要求 3×3 視窗內深度比 > 1.1
++  （`--seam-jump-ratio`）、inverse depth 在那裡彎折，而且 9×9 內至少 15 個候選（斷層是線，雜訊是點）。
++  平面和斜面（例如桌面）的 inverse depth 是線性的，不會被當成斷層。每條斷層的細帶寬度依它自己的視差，最多 20 px。
++- 診斷圖：`seam_edges.png`（偵測到的斷層）、`seam_band_raw.png`（過濾前的細帶）、`seam_depth_mm.png`（16-bit 深度，mm）。
+ - 細帶占畫面超過 15%（`--seam-max-frac`）時，`layered_report.json` 的 `warnings` 會記一筆。
+ - 0° 不透出：細帶點只放在 SHARP 自己的點在前面累積不透明度 ≥ 0.998 的地方（`--seam-min-alpha`，含周圍 3 px），
+   `seam.zero_view_est` 是估計的 0° 受影響像素；`layer_A.border_soft_px` 是畫框邊 2 px 內 SHARP 半透明的像素
+@@ -115,9 +117,10 @@ python run_unified_pipeline.py --image path\to\photo.jpg --preset demo-8gb-min -
+ - 等於 `demo-8gb` 再加：`--no-shape-depth --no-far-field --no-cut-rubber-sheet --no-back-layer --no-edge-band --seam-fill`。
+ - 新輸出：`seam_band.png`（細帶位置）、`inpaint_seam.png`（LaMa 補完的圖）、`layered_report.json` 的 `seam`
+   （`width_px`、`band_px`、`n_lifted`）、`coverage_gsplat.json` 的 `zero_view_diff`（0° 時和 SHARP 的差，應為 0）、`zero_view_diff.png`。
+-- 一鍵執行（筆電，已啟用 Python 環境）：`cmd /c scripts\run_min_cup.cmd`。會跑 pytest、複製
+-  `outputs\teaser_cup_8gb_lama` 的場景快取、設好 VS x64 / CUDA 12.6 / `USE_HUB_KERNELS`、跑杯子到
+-  `outputs\teaser_cup_8gb_min2`，最後只印精簡結果並存成 `summary.txt`。
++- 一鍵執行（筆電，Anaconda Prompt、`conda activate sharp`、cd 到 repo）：`scripts\run_min_cup.cmd`。
++  先設好 VS 2022 x64（找不到 `cl.exe` 就停）與 CUDA 12.6（找不到 `nvcc.exe` 就停）、`USE_HUB_KERNELS=NO`，
++  再跑 pytest、複製 `outputs\teaser_cup_8gb_lama` 的場景快取、跑杯子到 `outputs\teaser_cup_8gb_min3`，
++  最後只印精簡結果並存成 `summary.txt`。
+ - 限制：SHARP 輪廓半透明的地方不補點，所以 ±12° 時輪廓旁可能留幾個像素的細縫。細帶最寬 20 px，前後深度差很大（±12° 視差超過 20 px）的地方仍可能有細縫。
+ 
+ Windows 注意：NVIDIA 驅動可能在顯存不夠時偷用系統記憶體（工作管理員的「共用 GPU 記憶體」上升），
+diff --git a/demo_steps/core.py b/demo_steps/core.py
+index 197f60c..d161a30 100644
+--- a/demo_steps/core.py
++++ b/demo_steps/core.py
+@@ -79,6 +79,7 @@ class LayeredConfig:
+     seam_jump_radius: int = 1  # edges: relative depth jump inside a (2r+1)^2 window ...
+     seam_jump_ratio: float = 1.1  # ... larger than this ratio
+     seam_curv_ratio: float = 0.04  # ... where inverse depth bends (planes and slopes never qualify)
++    seam_denoise_px: int = 2  # 5x5 median before edge detection (single splats peeking through)
+     seam_max_frac: float = 0.15  # warn when the band covers more of the image than this
+     seam_min_alpha: float = 0.998  # seam points only where SHARP is this opaque at 0 deg (no show-through)
+     seam_alpha_radius: int = 3  # ... over this neighbourhood (a 1.5x splat spills ~3 px)
+@@ -310,11 +311,14 @@ def run_layered_core(
+         margins = outpaint_margins(K, W, H, poses, float(np.percentile(edge, cfg.outpaint_depth_pct)), pad=cfg.outpaint_pad)
+     seam = np.zeros((H, W), dtype=bool)
+     if cfg.seam_fill:
+-        seam, seam_bg, seam_w = seam_band(
++        seam, seam_bg, seam_w, seam_edges = seam_band(
+             depth_full, scene.f_px, orbit_baseline(np.asarray(pivot), cfg.orbit_deg), min_shift_px=cfg.min_shift_px,
+             jump_radius=cfg.seam_jump_radius, min_px=cfg.seam_min_px, max_px=cfg.seam_max_px, smooth_px=cfg.seam_smooth_px,
+             depth_bias=cfg.seam_depth_bias, jump_ratio=cfg.seam_jump_ratio, curv_ratio=cfg.seam_curv_ratio,
++            denoise_px=cfg.seam_denoise_px, return_edges=True,
+         )
++        images["seam_edges"] = seam_edges
++        images["seam_depth_mm"] = np.clip(np.nan_to_num(depth_full * 1000.0, posinf=0.0), 0, 65535).astype(np.uint16)
+         rep["seam"] = dict(width_px=seam_w, band_px=int(seam.sum()), band_frac=round(float(seam.mean()), 4))
+         warn = band_warning(seam, cfg.seam_max_frac)
+         if warn:
+diff --git a/demo_steps/seam_fill.py b/demo_steps/seam_fill.py
+index 2115d71..dae4e4d 100644
+--- a/demo_steps/seam_fill.py
++++ b/demo_steps/seam_fill.py
+@@ -56,6 +56,22 @@ def grow_fill(values: np.ndarray, known: np.ndarray, target: np.ndarray, steps:
+     return np.where(k, v, np.nan)
+ 
+ 
++def median_filter(depth: np.ndarray, radius: int = 2) -> np.ndarray:
++    """(2r+1)^2 median ignoring non-finite pixels (removes single splats peeking through from behind)."""
++    if radius <= 0:
++        return depth.copy()
++    h, w = depth.shape
++    p = np.pad(np.where(np.isfinite(depth), depth, np.nan), radius, constant_values=np.nan)
++    stack = np.stack([p[dy : dy + h, dx : dx + w] for dy in range(2 * radius + 1) for dx in range(2 * radius + 1)])
++    with np.errstate(all="ignore"):
++        import warnings
++
++        with warnings.catch_warnings():
++            warnings.simplefilter("ignore", RuntimeWarning)
++            out = np.nanmedian(stack, axis=0)
++    return np.where(np.isfinite(out), out, np.inf)
++
++
+ def depth_jumps(
+     depth: np.ndarray,
+     f_px: float,
+@@ -64,13 +80,16 @@ def depth_jumps(
+     radius: int = 1,
+     jump_ratio: float = 1.1,
+     curv_ratio: float = 0.04,
++    support_radius: int = 4,
++    min_support: int = 15,
+ ) -> np.ndarray:
+-    """Real depth discontinuities only.
++    """Real depth discontinuities only (expects a denoised depth, see median_filter).
+ 
+     A pixel is an edge when the (2r+1)^2 window spans a relative depth jump > jump_ratio, the jump
+     moves by > min_shift_px along the path, and inverse depth bends there. Planes (also steep ones,
+     like a table seen at a grazing angle) have inverse depth affine in the image, so their second
+-    difference is ~0 and they are never edges.
++    difference is ~0 and they are never edges. Edges are lines: a candidate needs at least
++    min_support candidates in its (2*support_radius+1)^2 window, which drops isolated noise blobs.
+     """
+     finite = np.isfinite(depth) & (depth > 0)
+     lo, hi = local_min_max(np.where(finite, depth, np.inf), radius)
+@@ -85,7 +104,11 @@ def depth_jumps(
+     with np.errstate(invalid="ignore", divide="ignore"):
+         curv = np.where(finite, d2 / np.where(finite, inv, 1.0), 0.0)
+     _, curv_near = local_min_max(curv, radius)
+-    return jump & (curv_near > curv_ratio)
++    cand = jump & (curv_near > curv_ratio)
++    if support_radius > 0 and cand.any():
++        count = box_mean(cand.astype(np.float64), np.ones_like(cand), support_radius) * (2 * support_radius + 1) ** 2
++        cand &= count >= min_support
++    return cand
+ 
+ 
+ def band_warning(band: np.ndarray, max_frac: float) -> str | None:
+@@ -128,28 +151,36 @@ def seam_band(
+     depth_bias: float = 0.02,
+     jump_ratio: float = 1.1,
+     curv_ratio: float = 0.04,
+-) -> tuple[np.ndarray, np.ndarray, int]:
+-    """Returns (band, background_depth (nan outside band), width_px).
+-
+-    The band is the near side of real depth jumps, at most width_px away from them.
+-    Which side is near is decided per edge: depth below the geometric mean of the two sides.
++    denoise_px: int = 2,
++    return_edges: bool = False,
++):
++    """Returns (band, background_depth (nan outside band), width_px = widest band[, edges]).
++
++    The band is the near side of real depth jumps, at most as wide as that edge's own parallax
++    (+2 px, clipped to [min_px, max_px]). Which side is near is decided per edge: depth below the
++    geometric mean of the two sides. Detection runs on a median-filtered depth.
+     """
+     shape = depth.shape
+-    disc = depth_jumps(depth, f_px, baseline, min_shift_px, jump_radius, jump_ratio, curv_ratio)
++    dm = median_filter(depth, denoise_px)
++    disc = depth_jumps(dm, f_px, baseline, min_shift_px, jump_radius, jump_ratio, curv_ratio)
+     if not disc.any():
+-        return np.zeros(shape, bool), np.full(shape, np.nan), 0
+-    lo, hi = local_min_max(depth, jump_radius)
++        out = (np.zeros(shape, bool), np.full(shape, np.nan), 0)
++        return out + (disc,) if return_edges else out
++    lo, hi = local_min_max(dm, jump_radius)
+     with np.errstate(invalid="ignore", divide="ignore"):
+-        shift = float(np.nanmax(parallax_px(lo[disc], hi[disc], f_px, baseline)))
+-    width = int(np.clip(np.ceil(shift) + 2, min_px, max_px))
+-    zone = dilate(disc, width)
++        shift = np.where(disc, parallax_px(lo, hi, f_px, baseline), 0.0)
++    w_edge = np.clip(np.ceil(np.nan_to_num(shift)) + 2, min_px, max_px)
++    width = int(w_edge[disc].max())
++    zone = np.zeros(shape, bool)
++    for w in sorted({int(x) for x in np.unique(w_edge[disc])}):  # each edge reaches only as far as it opens
++        zone |= dilate(disc & (w_edge == w), max(w - jump_radius, 1))  # edge pixels already sit jump_radius off
+     with np.errstate(invalid="ignore"):
+         mid = grow_fill(np.sqrt(lo * hi), disc, zone, steps=width + 1)  # each edge's own split depth
+-        finite = np.isfinite(depth) & np.isfinite(mid)
+-        band = zone & finite & (depth < mid)
+-        ref = zone & finite & (depth >= mid)
+-    bg = grow_fill(depth, ref, band, steps=2 * width + 2)
++        finite = np.isfinite(dm) & np.isfinite(mid)
++        band = zone & finite & (dm < mid)
++        ref = zone & finite & (dm >= mid)
++    bg = grow_fill(dm, ref, band, steps=2 * width + 2)
+     bg = box_mean(bg, band & np.isfinite(bg), smooth_px) if smooth_px > 0 else bg
+     band &= np.isfinite(bg)
+     bg = np.where(band, bg * (1.0 + depth_bias), np.nan)
+-    return band, bg, width
++    return (band, bg, width, disc) if return_edges else (band, bg, width)
+diff --git a/scripts/run_min_cup.cmd b/scripts/run_min_cup.cmd
+index 849f588..ba69b1a 100644
+--- a/scripts/run_min_cup.cmd
++++ b/scripts/run_min_cup.cmd
+@@ -1,22 +1,29 @@
+ @echo off
+ rem One-shot laptop run of --preset demo-8gb-min on the cup photo. Paste back only what it prints.
+-rem Run from an activated Python env:  cmd /c scripts\run_min_cup.cmd
++rem Run in an Anaconda Prompt with the env active, from the repo folder:  scripts\run_min_cup.cmd
+ setlocal
+ cd /d "%~dp0.."
+-set "OUT=outputs\teaser_cup_8gb_min2"
++set "OUT=outputs\teaser_cup_8gb_min3"
+ set "CACHE=outputs\teaser_cup_8gb_lama\stage2_layered"
+ if not exist "%OUT%\stage2_layered" mkdir "%OUT%\stage2_layered"
+ 
+-rem VS 2022 x64 + CUDA 12.6 for the gsplat build (skipped if already in a VS x64 prompt)
+-if defined VSCMD_ARG_TGT_ARCH goto envdone
+-set "VSDIR=%ProgramFiles%\Microsoft Visual Studio\2022\Community"
+-set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+-if not exist "%VSWHERE%" goto vcvars
+-for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -property installationPath`) do set "VSDIR=%%i"
+-:vcvars
+-call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul
+-:envdone
++rem --- VS 2022 x64 compiler for the gsplat build (no parenthesised blocks: paths contain "(x86)") ---
++where cl >nul 2>&1
++if not errorlevel 1 goto have_cl
++set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
++if not exist "%VCVARS%" set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"
++if not exist "%VCVARS%" set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
++if not exist "%VCVARS%" set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
++if not exist "%VCVARS%" goto no_cl
++call "%VCVARS%" >nul
++cd /d "%~dp0.."
++where cl >nul 2>&1
++if errorlevel 1 goto no_cl
++:have_cl
++
++rem --- CUDA 12.6 ---
+ set "CUDA_HOME=%ProgramFiles%\NVIDIA GPU Computing Toolkit\CUDA\v12.6"
++if not exist "%CUDA_HOME%\bin\nvcc.exe" goto no_cuda
+ set "CUDA_PATH=%CUDA_HOME%"
+ set "PATH=%CUDA_HOME%\bin;%PATH%"
+ set USE_HUB_KERNELS=NO
+@@ -35,3 +42,14 @@ python run_unified_pipeline.py --image outputs\inputs\teaser_cup.png --preset de
+ set RUN_RC=%ERRORLEVEL%
+ python scripts\min_summary.py --out "%OUT%" --pytest-rc %PYTEST_RC% --run-rc %RUN_RC%
+ exit /b %RUN_RC%
++
++:no_cl
++echo exit: env=FAILED, cl.exe not found after vcvars64.bat (VS 2022 x64). Nothing was run.
++echo VCVARS=%VCVARS%
++echo exit: env=FAILED, cl.exe not found. VCVARS=%VCVARS%> "%OUT%\summary.txt"
++exit /b 2
++
++:no_cuda
++echo exit: env=FAILED, nvcc.exe not found in %CUDA_HOME%. Nothing was run.
++echo exit: env=FAILED, nvcc.exe not found in %CUDA_HOME%> "%OUT%\summary.txt"
++exit /b 2
+diff --git a/tests/test_min_mode_v2.py b/tests/test_min_mode_v2.py
+index d23a532..8954503 100644
+--- a/tests/test_min_mode_v2.py
++++ b/tests/test_min_mode_v2.py
+@@ -87,3 +87,43 @@ def test_zero_view_change_split_by_region():
+     seam[18, 18] = True
+     rep = zero_view_regions(a, b, seam, border_px=4, seam_pad=4)
+     assert rep == dict(changed_px_border=1, changed_px_seam=1, changed_px_other=1)
++
++
++def _cup_photo_depth(noise=0.0, speckle=0.0, seed=0):
++    """Laptop-size stand-in for the cup photo: wall, sloping table, cylinder cup standing on it, cork on top."""
++    v, u = np.mgrid[0:H, 0:W].astype(np.float64)
++    d = np.full((H, W), 2.5)
++    t = v >= 140
++    inv = 1 / 2.5 + (1.0 - 1 / 2.5) * (v - 140) / (300 - 140)  # table: 2.5 at v=140, 1.0 under the cup's base
++    d[t] = 1.0 / inv[t]
++    x = (u - 270) / 70.0
++    cup = (np.abs(x) < 1) & (v >= 100) & (v < 300)
++    d[cup] = 1.0 - 0.07 * np.sqrt(np.clip(1 - x[cup] ** 2, 0, 1))  # cylinder, nearest in the middle
++    cork = (np.abs(u - 270) < 22) & (v >= 72) & (v < 100)
++    d[cork] = 0.95
++    rng = np.random.default_rng(seed)
++    d = d * (1 + noise * rng.standard_normal((H, W)))
++    sp = rng.random((H, W)) < speckle
++    d[sp] = d[sp] * rng.uniform(1.1, 1.5, int(sp.sum()))  # single back splats peeking through, as in the z-buffer
++    return d, cup | cork
++
++
++def test_cup_photo_band_stays_small_with_noise():
++    """Laptop v2 run: band_frac 0.43 on the cup photo (noise and single back splats read as edges)."""
++    for noise, speckle in ((0.0, 0.0), (0.015, 0.0), (0.0, 0.03), (0.03, 0.05)):
++        d, obj = _cup_photo_depth(noise, speckle)
++        band, _, w = seam_band(d, F, BASE)
++        assert 0.02 < band.mean() < 0.10, (noise, speckle, band.mean())
++        assert (band & ~obj).mean() < 0.01, (noise, speckle)  # the table and wall stay out
++        assert w <= 20
++
++
++def test_band_width_follows_each_edge():
++    d = np.full((H, W), 1.12)
++    d[100:300, 60:160] = 1.0  # small step: ~10 px parallax -> ~12 px band
++    d[100:300, 360:460] = 0.4  # big step -> capped width
++    band, _, w = seam_band(d, F, BASE, min_px=10, max_px=20)
++    assert w == 20
++    assert band[150:250, 60 + 5].any()
++    assert not band[100 + 14 : 300 - 14, 60 + 14 : 160 - 14].any()  # the small step's band stays ~12 px
++    assert band[150:250, 360 + 15].any()  # the big step's band reaches further
+-- 
+2.43.0
+
