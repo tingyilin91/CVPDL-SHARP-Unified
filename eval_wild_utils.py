@@ -88,6 +88,39 @@ def masked_psnr(pred: np.ndarray, gt: np.ndarray, mask: np.ndarray) -> float | N
     return 10.0 * float(np.log10(255.0 ** 2 / max(mse, 1e-10)))
 
 
+def inpaint_holes(rgb: np.ndarray, covered: np.ndarray, method: str = "telea", radius: int = 3) -> np.ndarray:
+    """Naive fill baseline: OpenCV inpainting (Telea or Navier-Stokes) of the pixels a render leaves uncovered."""
+    import cv2
+
+    holes = (~np.asarray(covered, bool)).astype(np.uint8) * 255
+    rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
+    if not holes.any():
+        return rgb.copy()
+    return cv2.inpaint(rgb, holes, radius, cv2.INPAINT_NS if method == "ns" else cv2.INPAINT_TELEA)
+
+
+def with_inpaint(render: Callable, fill: Callable | None = None, base: str = "sharp", name: str = "inpaint") -> Callable:
+    """Wrap render(method, target) so that method `name` is `base`'s render with its holes filled by
+    fill(rgb, holes); the base is rendered once per target and the coverage stays the base's own."""
+    fill = fill or (lambda rgb, holes: inpaint_holes(rgb, ~holes))
+    cache: dict = {}
+
+    def r(m, t):
+        if m not in (base, name):
+            return render(m, t)
+        key = id(t)
+        if key not in cache:
+            cache.clear()
+            cache[key] = render(base, t)
+        rgb, cov = cache[key]
+        if m == base:
+            return rgb, cov
+        cov = np.asarray(cov, bool)
+        return fill(np.array(rgb, copy=True), ~cov), cov
+
+    return r
+
+
 def evaluate_targets(targets: list[dict], methods: list[str], render: Callable, scorers: dict[str, Callable],
                      common: tuple[str, ...] | None = None, common_scorer: Callable | None = None,
                      regions: dict[str, Callable] | None = None) -> list[dict]:

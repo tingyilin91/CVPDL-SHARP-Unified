@@ -17,7 +17,9 @@ every scene in results.json are rendered again and scored at the frames' native 
 default scorer downsizes to 512 px on the long side), with SSIM, the common-coverage scope and a
 "revealed" scope (pixels final covers and SHARP does not: the newly revealed background, vs GT).
 Writes results_fullres.json, errors_fullres.json and eval_summary_fullres.txt; the 512 px results and
-eval_summary.txt are left as they are.
+eval_summary.txt are left as they are. A naive baseline row "SHARP+inpaint" (SHARP's render with its holes
+filled by OpenCV inpainting, Telea by default; coverage stays SHARP's) is scored in every table, with the
+paired difference final-(SHARP+inpaint).
 """
 
 from __future__ import annotations
@@ -45,8 +47,8 @@ from demo_steps.camera_path import video_w2c
 from demo_steps.cli import apply_preset, build_configs, demo_options, pop_demo_kwargs
 import eval_wildrgbd_cvpdl as ewc
 from eval_wild_utils import (
-    composite_outside, compose_still, dedup_counts, dedup_report, evaluate_targets, masked_psnr, parse_scenes, resolve_scenes,
-    run_scenes, scene_done, scene_list_report, short_name, summary_table,
+    composite_outside, compose_still, dedup_counts, dedup_report, evaluate_targets, inpaint_holes, masked_psnr, parse_scenes,
+    resolve_scenes, run_scenes, scene_done, scene_list_report, short_name, summary_table, with_inpaint,
 )
 from eval_wildrgbd_cvpdl import PARTS, load_wildrgbd_scene, object_front_mask, render_target_view, score_full_frame, score_object_mask
 from remote_zip import RemoteSplitZip
@@ -55,8 +57,8 @@ from run_unified_pipeline import run_unified_pipeline
 
 LOGGER = logging.getLogger(__name__)
 METHODS = ["sharp", "demo", "dedup"]
-LABELS = {"sharp": "SHARP", "demo": "final", "dedup": "final+dedup"}
-DIFFS = [("demo", "sharp"), ("dedup", "demo")]
+LABELS = {"sharp": "SHARP", "inpaint": "SHARP+inpaint", "demo": "final", "dedup": "final+dedup"}
+DIFFS = [("demo", "sharp"), ("demo", "inpaint"), ("dedup", "demo")]
 
 
 REGIONS = {"revealed": lambda cov: cov["demo"] & ~cov["sharp"]}  # newly revealed background (final has it, SHARP has a hole)
@@ -91,12 +93,14 @@ def score_common_full_res(pred: np.ndarray, mask: np.ndarray, gt: np.ndarray) ->
 @click.option("--summary-only", is_flag=True, help="only rebuild eval_summary.txt (with --rescore: eval_summary_fullres.txt)")
 @click.option("--rescore", is_flag=True, help="no generation: score the cached .ply of the scenes in results.json at full resolution, "
               "with SSIM and the newly revealed region (results_fullres.json, eval_summary_fullres.txt)")
+@click.option("--inpaint-baseline", type=click.Choice(["telea", "ns", "none"]), default="telea", show_default=True,
+              help="with --rescore: the SHARP+inpaint row (OpenCV inpainting of SHARP's holes)")
 @click.option("--dedup-ablation/--no-dedup-ablation", default=True, show_default=True,
               help="add the final+dedup row (minimal mode with --dedup-generated)")
 @click.option("--demo-yaw-range", type=float, default=12.0, show_default=True)
 @demo_options
 @click.pass_context
-def main(ctx, sharp_ckpt, output_dir, data_dir, scene_list, target_angles, still_yaw, summary_only, rescore, dedup_ablation, demo_yaw_range, **demo_kw):
+def main(ctx, sharp_ckpt, output_dir, data_dir, scene_list, target_angles, still_yaw, summary_only, rescore, inpaint_baseline, dedup_ablation, demo_yaw_range, **demo_kw):
     logging_utils.configure(logging.INFO)
     output_dir.mkdir(parents=True, exist_ok=True)
     angles = [float(a) for a in target_angles.split(",") if a.strip()]
@@ -104,7 +108,9 @@ def main(ctx, sharp_ckpt, output_dir, data_dir, scene_list, target_angles, still
     methods = METHODS if dedup_ablation else METHODS[:2]
     results_path = output_dir / "results.json"
     if rescore:
-        rescore_cached(output_dir, data_dir, angles, methods, summary_only=summary_only)
+        if inpaint_baseline != "none":
+            methods = methods[:1] + ["inpaint"] + methods[1:]
+        rescore_cached(output_dir, data_dir, angles, methods, summary_only=summary_only, inpaint=inpaint_baseline)
         return
     if summary_only:
         _write_summary(json.loads(results_path.read_text(encoding="utf-8")), angles, output_dir, methods)
@@ -234,7 +240,8 @@ def main(ctx, sharp_ckpt, output_dir, data_dir, scene_list, target_angles, still
     _write_summary(results, angles, output_dir, methods)
 
 
-def rescore_cached(output_dir: Path, data_dir: Path, angles: list[float], methods: list[str], summary_only: bool = False) -> None:
+def rescore_cached(output_dir: Path, data_dir: Path, angles: list[float], methods: list[str], summary_only: bool = False,
+                   inpaint: str = "telea") -> None:
     """Full-resolution rescoring of the cached .ply (see the module docstring)."""
     out_json = output_dir / "results_fullres.json"
     if summary_only:
@@ -255,7 +262,8 @@ def rescore_cached(output_dir: Path, data_dir: Path, angles: list[float], method
         safe = scene.replace("/", "_")
         d = output_dir / safe
         plys = {"sharp": d / f"{safe}_sharp.ply", "demo": d / f"{safe}_final.ply", "dedup": d / f"{safe}_dedup.ply"}
-        missing = [LABELS[m] for m in methods if not plys[m].exists()]
+        geo = [m for m in methods if m in plys]  # methods with their own .ply (SHARP+inpaint is derived from SHARP)
+        missing = [LABELS[m] for m in geo if not plys[m].exists()]
         if missing:
             raise FileNotFoundError("no cached .ply for " + ", ".join(missing) + " (run without --rescore first)")
         sd = load_wildrgbd_scene(z, scene, data_dir / "cup", target_angles=angles)
@@ -265,7 +273,7 @@ def rescore_cached(output_dir: Path, data_dir: Path, angles: list[float], method
         h, w = sd["depth0"].shape
         f0 = float(k[0, 0])
         raw = {}
-        for m in methods:
+        for m in geo:
             g_cpu, mt = load_ply(plys[m])
             raw[m] = g_cpu.to(device)
             if m == "sharp":
@@ -276,13 +284,14 @@ def rescore_cached(output_dir: Path, data_dir: Path, angles: list[float], method
         gt_d = sd["depth0"][sd["mask0"] & (sd["depth0"] > 0)]
         scale = float(np.median(gt_d)) / max(z_sharp, 1e-4)
         s_mat = torch.cat([torch.eye(3, device=device) * scale, torch.zeros(3, 1, device=device)], dim=1)
-        scaled = {m: apply_transform(raw[m], s_mat) for m in methods}
+        scaled = {m: apply_transform(raw[m], s_mat) for m in geo}
         rend = gsplat.GSplatRenderer(color_space=meta.color_space)
 
-        def render(m, t):
+        def render_geo(m, t):
             w2c = torch.from_numpy(t["rel"]).float().to(device)
             return render_target_view(scaled[m], w2c, k, w, h, "gsplat", meta.color_space, rend)
 
+        render = with_inpaint(render_geo, lambda rgb, holes: inpaint_holes(rgb, ~holes, inpaint))
         recs = evaluate_targets(sd["targets"], methods, render, {"full_frame": score_full_res},
                                 common=("sharp", "demo"), common_scorer=score_common_full_res, regions=REGIONS)
         for r in recs:
@@ -309,6 +318,8 @@ def fullres_summary(results: dict, angles: list[float], methods: list[str] = MET
         text += "\n\n" + summary_table(results, methods, angles, labels=LABELS, scope=scope, diffs=diffs, rows=False)
     text += ("\nrevealed: LPIPS/DISTS/SSIM are on the frame with GT outside the region, so their gaps grow with cov; "
              "PSNR is over the region only. SHARP has no points there, so its row is the cost of the hole.")
+    if "inpaint" in methods:
+        text += "\nSHARP+inpaint: SHARP's render with its holes filled by OpenCV inpainting (a naive 2D fill; cov stays SHARP's)."
     dr = dedup_report(results)
     if dr:
         text += "\n" + dr

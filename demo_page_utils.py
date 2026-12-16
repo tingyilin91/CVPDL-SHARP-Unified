@@ -65,6 +65,103 @@ def side_by_side(panels: list[np.ndarray], gap: int = 8, fill: int = 255) -> np.
     return np.concatenate(out, axis=1)
 
 
+# ---------- orbit pivot on the main subject ----------
+
+def _project(pts: np.ndarray, f: float, w: int, h: int) -> tuple[np.ndarray, np.ndarray]:
+    z = np.maximum(pts[:, 2], 1e-4)
+    return pts[:, 0] * f / z + (w - 1) / 2.0, pts[:, 1] * f / z + (h - 1) / 2.0
+
+
+def project_offset(p: np.ndarray, w2c: np.ndarray, f: float, w: int, h: int) -> tuple[float, float]:
+    """Screen position of a 3D point under w2c, as an offset from the frame centre in frame widths / heights."""
+    q = np.asarray(w2c, np.float64)[:3, :3] @ np.asarray(p, np.float64) + np.asarray(w2c, np.float64)[:3, 3]
+    u = q[0] * f / max(q[2], 1e-6) + (w - 1) / 2.0
+    v = q[1] * f / max(q[2], 1e-6) + (h - 1) / 2.0
+    return (u - (w - 1) / 2.0) / w, (v - (h - 1) / 2.0) / h
+
+
+def _resize_mask(m: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    m = np.asarray(m, bool)
+    if m.shape == tuple(shape):
+        return m
+    rows = (np.arange(shape[0]) * m.shape[0] / shape[0]).astype(int)
+    cols = (np.arange(shape[1]) * m.shape[1] / shape[1]).astype(int)
+    return m[rows][:, cols]
+
+
+def pick_subject_mask(items: list[tuple[str, np.ndarray]], shape: tuple[int, int], central: float = 0.6,
+                      min_frac: float = 0.005) -> tuple[np.ndarray | None, str]:
+    """Subject = the scene parse's "object" masks whose centroid lies in the central `central` part of the
+    frame (an object in a corner is not what the photo is about). None (and why) when there is none."""
+    objs = [_resize_mask(m, shape) for k, m in items if k == "object" and np.asarray(m).any()]
+    if not objs:
+        return None, "no object in the scene parse"
+    keep = []
+    for m in objs:
+        ys, xs = np.nonzero(m)
+        if abs(xs.mean() / shape[1] - 0.5) <= central / 2 and abs(ys.mean() / shape[0] - 0.5) <= central / 2:
+            keep.append(m)
+    if not keep:
+        return None, "no object near the centre"
+    u = np.logical_or.reduce(keep)
+    if u.mean() < min_frac:
+        return None, "objects too small"
+    return u, "objects"
+
+
+def load_parse_items(stage_dir: Path) -> list[tuple[str, np.ndarray]]:
+    """(kind, mask) per item of the cached scene parse (scene_layout.json + scene_masks.npz), [] if missing."""
+    lay, npz = Path(stage_dir) / "scene_layout.json", Path(stage_dir) / "scene_masks.npz"
+    if not (lay.exists() and npz.exists()):
+        return []
+    items = json.loads(lay.read_text(encoding="utf-8")).get("items", [])
+    masks = np.load(npz)
+    return [(str(it.get("kind", "object")), masks[f"m{i}"]) for i, it in enumerate(items) if f"m{i}" in masks]
+
+
+def _centre_of(pts: np.ndarray) -> np.ndarray:
+    """Same rule as the pipeline's object pivot: x median, y mid-height, z pushed behind the front by 0.8 x half width."""
+    lo, med, hi = np.quantile(pts, [0.05, 0.5, 0.95], axis=0)
+    return np.array([med[0], 0.5 * (lo[1] + hi[1]), med[2] + 0.8 * 0.5 * (hi[0] - lo[0])])
+
+
+def _weighted_quantile(x: np.ndarray, w: np.ndarray, q: float) -> float:
+    o = np.argsort(x)
+    c = np.cumsum(w[o])
+    return float(x[o][np.searchsorted(c, q * c[-1])])
+
+
+def subject_pivot(means: np.ndarray, opacities: np.ndarray, f: float, w: int, h: int, mask: np.ndarray | None = None,
+                  q: float = 0.15, band: float = 0.2) -> tuple[np.ndarray, str, np.ndarray]:
+    """Orbit pivot on the main subject: (pivot xyz, source, selected points).
+
+    source "mask": points that project into `mask` (the central objects of the scene parse).
+    source "centre": no usable mask, so the nearer depth layer at the frame centre: in the central ellipse
+    (half width / height = 1/4 of the frame) the centre-weighted `q` quantile of log depth, then every point
+    within +-`band` in log depth inside twice that ellipse. A wide scene's median depth lands on the far
+    background, and turning about it swings the subject out of the frame.
+    source "median": too few points either way, so the scene median (the old fallback)."""
+    pts = np.asarray(means, np.float64)
+    valid = (pts[:, 2] > 0.1) & (np.asarray(opacities) > 0.15)
+    u, v = _project(pts, f, w, h)
+    inb = valid & (u >= 0) & (u <= w - 1) & (v >= 0) & (v <= h - 1)
+    if mask is not None:
+        m = _resize_mask(mask, (h, w))
+        sel = np.zeros(len(pts), bool)
+        idx = np.nonzero(inb)[0]
+        sel[idx] = m[np.round(v[idx]).astype(int), np.round(u[idx]).astype(int)]
+        if sel.sum() > 100:
+            return _centre_of(pts[sel]), "mask", sel
+    r2 = ((u - (w - 1) / 2.0) / (0.25 * w)) ** 2 + ((v - (h - 1) / 2.0) / (0.25 * h)) ** 2
+    core = inb & (r2 <= 1.0)
+    if core.sum() < 100:
+        return np.median(pts[valid], axis=0) if valid.any() else np.array([0.0, 0.0, 2.0]), "median", valid
+    lz = np.log(np.maximum(pts[:, 2], 1e-4))
+    zc = _weighted_quantile(lz[core], np.exp(-0.5 * r2[core]), q)
+    sel = inb & (r2 <= 4.0) & (np.abs(lz - zc) < band)
+    return _centre_of(pts[sel]), "centre", sel
+
+
 _IMG_RE = re.compile(r'"(?:[\w-]+/)?([\w-]+\.jpg)"\s*:\s*"data:image/jpeg;base64,([A-Za-z0-9+/=]+)"')
 
 

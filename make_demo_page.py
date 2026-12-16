@@ -13,6 +13,14 @@ Per photo (cached, so a rerun skips finished photos and reuses the .ply):
   <slug>_o.jpg, _t.jpg   input and thumbnail
 and index.html (open it in a browser; all files stay next to it), summary.json, demo_summary.txt.
 The summary gives the share of pixels left uncovered (holes) over the 25 frames per method.
+
+2026-12-16: the orbit turns about the main subject (--pivot subject, default), as SHARP_DEMO does, instead
+of the pipeline's pivot, which is the scene median depth when the scene parse has no usable object and then
+sits on the far background, so at +-12 deg the subject swings out of the frame. The subject is the scene
+parse's central "object" masks, or, without one, the nearer depth layer at the frame centre (see
+demo_page_utils.subject_pivot). --pivot pipeline keeps the old path. --rerender redraws every finished photo
+from the cached .ply (no SHARP / FLUX rerun). The minimal mode's outpainting was planned on the pipeline's
+path, so frame edges the new path reveals can stay empty; the hole shares in the summary show it.
 """
 
 from __future__ import annotations
@@ -36,8 +44,10 @@ from sharp.utils import gsplat, io
 from sharp.utils import logging as logging_utils
 from sharp.utils.gaussians import load_ply, save_ply
 
+from cvpdl_utils import squeeze_gs
 from demo_page_utils import (
-    DEMO_PHOTOS, DEMO_YAWS, build_html, extract_demo_images, list_photos, make_sprite, pingpong, side_by_side, split_sprite, tile_size,
+    DEMO_PHOTOS, DEMO_YAWS, build_html, extract_demo_images, list_photos, load_parse_items, make_sprite, pick_subject_mask, pingpong,
+    project_offset, side_by_side, split_sprite, subject_pivot, tile_size,
 )
 from demo_steps.camera_path import video_w2c
 from demo_steps.cli import apply_preset, build_configs, demo_options, pop_demo_kwargs
@@ -78,10 +88,13 @@ def _jpg(path: Path, img: np.ndarray, q: int = 88) -> None:
 @click.option("--only", type=str, default="", help="comma-separated slugs, e.g. 7C208750,w2_horses (default: all)")
 @click.option("--no-demo-photos", is_flag=True, help="only the photos in --photos")
 @click.option("--page-only", is_flag=True, help="only rebuild index.html and demo_summary.txt")
+@click.option("--rerender", is_flag=True, help="redraw finished photos from the cached .ply (new pivot); never reruns SHARP or FLUX")
+@click.option("--pivot", type=click.Choice(["subject", "pipeline"]), default="subject", show_default=True,
+              help="orbit about the main subject, or about the pipeline's pivot (the old page)")
 @click.option("--demo-yaw-range", type=float, default=12.0, show_default=True)
 @demo_options
 @click.pass_context
-def main(ctx, sharp_ckpt, output_dir, demo_html, photos, only, no_demo_photos, page_only, demo_yaw_range, **demo_kw):
+def main(ctx, sharp_ckpt, output_dir, demo_html, photos, only, no_demo_photos, page_only, rerender, pivot, demo_yaw_range, **demo_kw):
     logging_utils.configure(logging.INFO)
     out = output_dir
     inputs = out / "inputs"
@@ -121,17 +134,21 @@ def main(ctx, sharp_ckpt, output_dir, demo_html, photos, only, no_demo_photos, p
     pre.pop("bg_mode", None)
     demo_kw = pop_demo_kwargs(pre)
     layered_cfg, model_cfg = build_configs(demo_kw)
-    sharp_net, sharp_predictor = _load_sharp_predictor(sharp_ckpt, device, use_fp16=True)
+    sharp_net, sharp_predictor = (None, None) if rerender else _load_sharp_predictor(sharp_ckpt, device, use_fp16=True)
     print(f"{len(plist)} photos: " + ", ".join(p["slug"] for p in plist))
 
     for i, p in enumerate(plist, 1):
         slug = p["slug"]
-        if summary.get(slug, {}).get("done") and (out / f"{slug}_1.jpg").exists():
+        cached = (out / "cache" / slug / f"{slug}_final.ply").exists()
+        if summary.get(slug, {}).get("done") and (out / f"{slug}_1.jpg").exists() and not (rerender and cached):
             print(f"[{i}/{len(plist)}] {slug}: done before, skipped")
+            continue
+        if rerender and not cached:
+            print(f"[{i}/{len(plist)}] {slug}: no cached .ply, skipped (--rerender never generates)")
             continue
         t0 = time.time()
         try:
-            rec = _process(p, out, device, sharp_net, sharp_predictor, layered_cfg, model_cfg, demo_kw)
+            rec = _process(p, out, device, sharp_net, sharp_predictor, layered_cfg, model_cfg, demo_kw, pivot_mode=pivot)
             rec.update(done=True, seconds=round(time.time() - t0, 1))
         except Exception as e:  # noqa: BLE001 - one bad photo must not stop the others
             LOGGER.error("photo %s failed:\n%s", slug, traceback.format_exc())
@@ -144,7 +161,7 @@ def main(ctx, sharp_ckpt, output_dir, demo_html, photos, only, no_demo_photos, p
     _write_page(out, plist, summary)
 
 
-def _process(p: dict, out: Path, device, sharp_net, sharp_predictor, layered_cfg, model_cfg, demo_kw) -> dict:
+def _process(p: dict, out: Path, device, sharp_net, sharp_predictor, layered_cfg, model_cfg, demo_kw, pivot_mode: str = "subject") -> dict:
     slug = p["slug"]
     cache = out / "cache" / slug
     cache.mkdir(parents=True, exist_ok=True)
@@ -184,9 +201,21 @@ def _process(p: dict, out: Path, device, sharp_net, sharp_predictor, layered_cfg
         torch.cuda.empty_cache()
 
     gs = {"sharp": g0, "ours": g_fin_cpu.to(device)}
-    piv = np.asarray(info["pivot"], np.float64) if info.get("pivot") is not None else \
+    piv_old = np.asarray(info["pivot"], np.float64) if info.get("pivot") is not None else \
         _estimate_scene_pivot(g0, f0, w, h).detach().cpu().numpy()
     grav = np.asarray(info.get("gravity") or [0.0, 1.0, 0.0], np.float64)
+    means, _, _, _, opac = (t.detach().float().cpu().numpy() for t in squeeze_gs(g0))
+    mask, why = pick_subject_mask(load_parse_items(cache / "final" / "stage2_layered"), (h, w))
+    piv_new, src, sel = subject_pivot(means, opac, f0, w, h, mask=mask)
+    centroid = means[sel].mean(0) if sel.any() else piv_new
+
+    def off(pv):  # how far the subject's centre moves from the frame centre at -12 / +12 deg (fraction of the width)
+        return round(max(abs(project_offset(centroid, video_w2c(pv, grav, y), f0, w, h)[0]) for y in (-12.0, 12.0)), 3)
+
+    piv = piv_new if pivot_mode == "subject" else piv_old
+    pivot_rec = dict(mode=pivot_mode, source=src if src != "centre" else f"centre ({why})", xyz=np.round(piv, 3).tolist(),
+                     pipeline_z=round(float(piv_old[2]), 3), subject_z=round(float(piv_new[2]), 3),
+                     subject_offset_pm12=dict(subject=off(piv_new), pipeline=off(piv_old)))
     k = np.array([[f0, 0, w / 2.0], [0, f0, h / 2.0], [0, 0, 1]], np.float64)
     rend = gsplat.GSplatRenderer(color_space=meta.color_space)
     frames, holes = {}, {}
@@ -227,15 +256,21 @@ def _process(p: dict, out: Path, device, sharp_net, sharp_predictor, layered_cfg
     _jpg(out / f"{slug}_pm12.jpg", compose_still(still, names, [float(DEMO_YAWS[j]) for j in ends]), 92)
 
     del gs, frames, panels
-    return dict(name=p["name"], size=[w, h], ar=round(w / h, 4), holes=holes, ref=ref_path.exists())
+    return dict(name=p["name"], size=[w, h], ar=round(w / h, 4), holes=holes, ref=ref_path.exists(), pivot=pivot_rec)
 
 
 def _line(slug: str, rec: dict) -> str:
     if not rec.get("done"):
         return f"{slug}: FAILED {rec.get('error')}"
     hs, ho = rec["holes"]["sharp"], rec["holes"]["ours"]
-    return (f"{slug}: holes over the 25 frames SHARP {100 * hs['mean']:.1f}% / ours {100 * ho['mean']:.1f}%, "
+    line = (f"{slug}: holes over the 25 frames SHARP {100 * hs['mean']:.1f}% / ours {100 * ho['mean']:.1f}%, "
             f"at the worse of -12/+12 deg {100 * hs['at_pm12']:.1f}% / {100 * ho['at_pm12']:.1f}%, {rec['seconds'] / 60:.1f} min")
+    pv = rec.get("pivot")
+    if pv:
+        o = pv["subject_offset_pm12"]
+        line += (f"; pivot {pv['mode']} from {pv['source']}, depth {pv['subject_z']:.2f} (pipeline {pv['pipeline_z']:.2f}), "
+                 f"subject off centre at +-12 deg {o['subject']:.2f} W (pipeline pivot {o['pipeline']:.2f} W)")
+    return line
 
 
 def _write_page(out: Path, plist: list[dict], summary: dict) -> None:

@@ -189,6 +189,14 @@ scripts\run_proposal_extras.cmd
 - **重新評分（不重新生成）**：`eval_wild_min.py --rescore` 用快取的 SHARP / final / final+dedup，在 GT 影格原解析度算分（原本會縮到長邊 512），多 SSIM 欄，再多一張「新露出區」表（final 有畫面、SHARP 是破洞的像素，對 GT 比；PSNR 只算區內，LPIPS/DISTS/SSIM 在區外貼 GT，所以差距會隨區域大小變大）。輸出 `results_fullres.json`、`errors_fullres.json`、`eval_summary_fullres.txt`；原本的 `results.json` 與 `eval_summary.txt` 不動。
 - **SHARP_DEMO 式對照頁**：`make_demo_page.py` 從 `SHARP_DEMO/SHARP_DEMO.html` 取出九張照片（頁面內嵌的 660 px 版），每張跑 SHARP 與最小模式，畫 −12°…+12° 共 25 格（每格 1°），輸出 `outputs\demo_page\index.html`（三欄：SHARP、SHARP_DEMO 原頁結果、我們的版本）、每張一支並排 mp4 和一張 ±12° 靜態圖，`demo_summary.txt` 列每張的破洞比例。SHARP_DEMO 那欄還用了形狀深度修正、橡皮布切割與遠景層，最小模式沒開，所以有些照片那欄可能比我們好。`--photos 資料夾` 可加自己的照片（檔名 `<slug>_o.jpg` 會取代同名的示範照片，例如原解析度原圖），`--only 7C208750,w2_horses` 只跑幾張；一張新照片約 6 分鐘，跑完的會跳過。
 
+### 6d. 簡單基準與繞主體的 demo 頁（2026-12-16，筆電一鍵）
+```bat
+scripts\run_pivot_baseline.cmd
+```
+需要先跑過 6c，不會重跑 SHARP 或 FLUX。
+- 重算分數多一列 **SHARP+inpaint**：SHARP 的渲染把破洞用 OpenCV 補（預設 Telea，`--inpaint-baseline ns` 換 Navier-Stokes，`none` 關掉），三張表都有，另多一行 final−(SHARP+inpaint) 配對差。cov 欄仍是 SHARP 自己的覆蓋率。
+- demo 頁改成繞主體轉（`--pivot subject`，預設）：主體取場景解析中靠近畫面中央的 object 遮罩，沒有的話取畫面中央較近的那層深度。原本的樞紐點在場景解析沒有物體時是整個場景的中位深度，常落在遠方背景，±12° 時主體會移出畫面；`--pivot pipeline` 可回到舊的路徑。`--rerender` 用快取的 `.ply` 重畫所有已完成的照片。`demo_summary.txt` 每張多印樞紐點來源、深度，以及主體在 ±12° 偏離畫面中心多少（新、舊樞紐點各一個）。最小模式的外擴是照舊路徑規劃的，新路徑露出的畫面邊緣可能沒有補到，破洞比例會反映出來。
+
 ## 7. 還沒驗證的地方（雲端沒有 GPU）
 - CPU 測試涵蓋第 2–8 步的幾何與流程、顯存工具（量化選擇、模型輪替、峰值紀錄、prompt 快取）與 preset；
   接 SHARP、gsplat 與真模型的程式只確認過能編譯。
