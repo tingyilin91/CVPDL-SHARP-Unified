@@ -1,0 +1,1218 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SHARP 分層補全報告草稿</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,600;7..72,700&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0f1217);--ink:light-dark(#10131a,#e8eaee);--sub:light-dark(#4a505c,#a9b0bc);--rule:light-dark(#dfe2e7,#262b33);--red:light-dark(#c1121f,#ff6b72);--blue:light-dark(#0b4f8a,#7cb7ef);--plate:#ffffff;--soft:light-dark(#f5f6f8,#161a21)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.75 "Noto Sans TC","Literata",system-ui,sans-serif;overflow-x:clip}
+pre,.scroll{overflow-x:auto}.scroll a{flex:none}code{overflow-wrap:anywhere;font-size:.88em;background:var(--soft);padding:.1em .35em;border-radius:4px}
+html{scroll-padding-top:72px}
+header{padding:56px 20px 28px;border-bottom:1px solid var(--rule)}
+.wrap{max-width:1240px;margin:0 auto}
+.text{max-width:860px;margin:0 auto;padding:0 20px}
+h1{font:700 clamp(30px,4.4vw,50px)/1.1 "Literata","Noto Sans TC",serif;margin:0 0 14px;letter-spacing:-.01em}
+.lede{font-size:18px;color:var(--sub);max-width:820px;margin:0 0 26px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:18px;margin:6px 0 30px}
+.kpi{border-top:3px solid var(--blue);padding-top:10px}
+.kpi b{display:block;font:700 30px/1.15 "Literata",serif;color:var(--blue)}
+.kpi b em{font-style:normal;color:var(--red)}
+.kpi span{font-size:14.5px;color:var(--sub)}
+.hero{background:var(--soft);border-radius:14px;padding:18px}
+.hero svg{display:block;width:100%;height:auto;color:var(--ink)}
+.status{font-size:14px;color:var(--sub);margin:14px 0 0}
+nav{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--rule)}
+nav .row{display:flex;gap:4px;overflow-x:auto;padding:8px 16px;max-width:1240px;margin:0 auto;scrollbar-width:thin}
+nav a{flex:none;color:var(--sub);text-decoration:none;font-size:14px;padding:8px 10px;border-radius:8px;min-height:40px;display:flex;align-items:center}
+nav a:hover,nav a:focus-visible{color:var(--ink);background:var(--soft);outline:none}
+main{padding:10px 0 80px}
+h2{font:700 30px/1.2 "Literata","Noto Sans TC",serif;margin:64px 0 16px;padding-top:12px;border-top:2px solid var(--ink)}
+h3{font:700 20px/1.35 "Literata","Noto Sans TC",serif;margin:36px 0 10px;color:var(--blue)}
+p,li{max-width:68ch}
+ul,ol{padding-left:1.3em}li{margin:4px 0}
+strong{font-weight:700}
+a{color:var(--blue)}
+table{border-collapse:collapse;width:100%;font-size:14.5px;line-height:1.55;margin:16px 0 22px}
+th{text-align:left;font-weight:700;border-bottom:2px solid var(--ink);padding:8px 10px;white-space:nowrap}
+td{border-bottom:1px solid var(--rule);padding:8px 10px;vertical-align:top}
+tbody tr:hover{background:var(--soft)}
+figure.plate{margin:28px calc(50% - min(620px,50vw - 10px));padding:0}
+figure.plate img,figure.plate svg{display:block;width:100%;height:auto;background:var(--plate);border-radius:10px;border:1px solid var(--rule)}
+figure.plate svg{background:var(--soft);color:var(--ink);padding:12px}
+figcaption{max-width:860px;margin:10px auto 0;padding:0 20px;font-size:14.5px;color:var(--sub)}
+mark.todo{background:none;color:var(--red);font-weight:700;font-size:.86em;border:1.5px solid var(--red);border-radius:6px;padding:0 .4em;margin-right:.3em;white-space:nowrap}
+hr{border:0;border-top:1px solid var(--rule);margin:40px 0}
+footer{border-top:1px solid var(--rule);padding:24px 20px 50px;color:var(--sub);font-size:14px}
+@media(max-width:600px){body{font-size:16px}h2{font-size:25px}table{font-size:13px}th{white-space:normal}.kpi b{font-size:25px}header{padding-top:36px}}
+</style></head><body>
+<header><div class="wrap">
+<h1>單張照片到可自由轉動視角的 3D 場景：以分層與生成式補全擴展 SHARP</h1>
+<p class="lede">SHARP 一秒內把照片轉成清晰的 3D 高斯場景，但轉動視角就露出空缺。v3 只執行一次 SHARP，把場景拆成物件層與背景層，再用背景板、兩圈外擴與幾何規則補全；生成模型只補 SHARP 沒有的部分。</p>
+<div class="kpis">
+<div class="kpi"><b><em>11–32%</em> → 0–4%</b><span>yaw ±28° 時未覆蓋的像素（9 張照片，SHARP → v3）</span></div>
+<div class="kpi"><b>≤ 1.2 / 255</b><span>0° 視角與 SHARP 的平均差異（9 張中 8 張）</span></div>
+<div class="kpi"><b>約 4 min</b><span>新照片冷啟動，16 GB GPU；模型載入約佔一半</span></div>
+<div class="kpi"><b>0 次訓練</b><span>全部使用預訓練模型，加上本工作撰寫的幾何規則</span></div>
+</div>
+<div class="hero"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1265 500" role="img" class="pipe" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" aria-label="Pipeline: a single photo goes through scene analysis, one SHARP pass with object separation and skeleton rules, generative completion of hidden background, borders and sides, and is assembled into one 3D Gaussian scene.">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+<rect x="14" y="190" width="136" height="112" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45"/>
+<path d="M32,270 L66,232 L90,256 L108,240 L136,270 z" fill="currentColor" fill-opacity="0.25"/>
+<circle cx="118" cy="218" r="9" fill="#257de0" fill-opacity="0.6"/>
+<text x="82.0" y="290" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Single photo</text>
+<text x="82.0" y="320" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">+ EXIF focal length</text>
+<rect x="200" y="16" width="221" height="422" rx="12" fill="currentColor" fill-opacity="0.025" stroke="currentColor" stroke-opacity="0.12"/>
+<text x="310.5" y="40" text-anchor="middle" font-size="14.5" font-weight="700" fill="currentColor">Scene analysis</text>
+<rect x="208" y="62.0" width="205" height="60" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/><text x="310.5" y="82.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">VLM scene parse</text><text x="310.5" y="98.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">Qwen3.5-4B: objects, shape</text><text x="310.5" y="112.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">class, support, background</text>
+<line x1="310.5" y1="124.0" x2="310.5" y2="136.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="208" y="139.0" width="205" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="310.5" y="159.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Label checks</text><text x="310.5" y="175.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">every VLM label verified</text><text x="310.5" y="189.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">by a geometric test</text>
+<line x1="310.5" y1="201.0" x2="310.5" y2="213.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="208" y="216.0" width="205" height="60" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/><text x="310.5" y="236.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Masks</text><text x="310.5" y="252.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">SAM 2.1 Hiera-L, one</text><text x="310.5" y="266.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">mask per parsed object</text>
+<line x1="310.5" y1="278.0" x2="310.5" y2="290.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="208" y="293.0" width="205" height="60" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/><text x="310.5" y="313.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Gravity</text><text x="310.5" y="329.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">GeoCalib vertical</text><text x="310.5" y="343.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">direction and roll</text>
+<line x1="310.5" y1="355.0" x2="310.5" y2="367.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="208" y="370.0" width="205" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="310.5" y="390.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Camera plan</text><text x="310.5" y="406.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">pivot ≤ 1.5 × nearest depth,</text><text x="310.5" y="420.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">arc about the gravity axis</text>
+<line x1="154" y1="246.0" x2="196" y2="246.0" stroke="currentColor" stroke-width="2" marker-end="url(#ar)"/>
+<rect x="489" y="16" width="221" height="422" rx="12" fill="currentColor" fill-opacity="0.025" stroke="currentColor" stroke-opacity="0.12"/>
+<text x="599.5" y="40" text-anchor="middle" font-size="14.5" font-weight="700" fill="currentColor">Geometry (one SHARP pass)</text>
+<rect x="497" y="62.0" width="205" height="60" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/><text x="599.5" y="82.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">SHARP</text><text x="599.5" y="98.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">photo → 1.2 M Gaussians</text><text x="599.5" y="112.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">in about 1 s</text>
+<line x1="599.5" y1="124.0" x2="599.5" y2="161.66666666666666" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="497" y="164.66666666666666" width="205" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="599.5" y="184.66666666666666" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Object separation</text><text x="599.5" y="200.66666666666666" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">per-object layers, hidden</text><text x="599.5" y="214.66666666666666" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">background split off</text>
+<line x1="599.5" y1="226.66666666666666" x2="599.5" y2="264.3333333333333" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="497" y="267.3333333333333" width="205" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="599.5" y="287.3333333333333" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Skeleton rules</text><text x="599.5" y="303.3333333333333" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">circles stay round, upright</text><text x="599.5" y="317.3333333333333" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">parts follow gravity</text>
+<line x1="599.5" y1="329.3333333333333" x2="599.5" y2="367.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="497" y="370.0" width="205" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="599.5" y="390.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Back layers</text><text x="599.5" y="406.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">silhouette backing,</text><text x="599.5" y="420.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">ghost-copy removal</text>
+<line x1="425" y1="246.0" x2="485" y2="246.0" stroke="currentColor" stroke-width="2" marker-end="url(#ar)"/>
+<text x="455.0" y="237.0" text-anchor="middle" font-size="10.5" fill="currentColor" fill-opacity="0.75">masks,</text>
+<text x="455.0" y="263.0" text-anchor="middle" font-size="10.5" fill="currentColor" fill-opacity="0.75">labels, arc</text>
+<rect x="778" y="16" width="241" height="422" rx="12" fill="currentColor" fill-opacity="0.025" stroke="currentColor" stroke-opacity="0.12"/>
+<text x="898.5" y="40" text-anchor="middle" font-size="14.5" font-weight="700" fill="currentColor">Generative completion</text>
+<rect x="786" y="62.0" width="225" height="60" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/><text x="898.5" y="82.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Object-removal plate</text><text x="898.5" y="98.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">Qwen-Image-Edit-2509</text><text x="898.5" y="112.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">Lightning, 4-bit, 8 steps</text>
+<line x1="898.5" y1="124.0" x2="898.5" y2="136.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="786" y="139.0" width="225" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="898.5" y="159.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Plate lift</text><text x="898.5" y="175.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">harmonic depth membrane,</text><text x="898.5" y="189.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">colour from the plate</text>
+<line x1="898.5" y1="201.0" x2="898.5" y2="213.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="786" y="216.0" width="225" height="60" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/><text x="898.5" y="236.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Border expansion</text><text x="898.5" y="252.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">FLUX.1 Fill, 4-bit,</text><text x="898.5" y="266.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">two rings (1280 / 1536 px)</text>
+<line x1="898.5" y1="278.0" x2="898.5" y2="290.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="786" y="293.0" width="225" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="898.5" y="313.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Border lift</text><text x="898.5" y="329.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">SHARP × depth-ratio field,</text><text x="898.5" y="343.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">depth ≥ 0.8 × nearest real</text>
+<line x1="898.5" y1="355.0" x2="898.5" y2="367.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="786" y="370.0" width="225" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="898.5" y="390.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Side fill</text><text x="898.5" y="406.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">object sides filled</text><text x="898.5" y="420.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">in views at ±25°</text>
+<line x1="714" y1="246.0" x2="774" y2="246.0" stroke="currentColor" stroke-width="2" marker-end="url(#ar)"/>
+<text x="744.0" y="237.0" text-anchor="middle" font-size="10.5" fill="currentColor" fill-opacity="0.75">layers,</text>
+<text x="744.0" y="263.0" text-anchor="middle" font-size="10.5" fill="currentColor" fill-opacity="0.75">renders</text>
+<rect x="1087" y="16" width="166" height="422" rx="12" fill="currentColor" fill-opacity="0.025" stroke="currentColor" stroke-opacity="0.12"/>
+<text x="1170.0" y="40" text-anchor="middle" font-size="14.5" font-weight="700" fill="currentColor">Output</text>
+<rect x="1095" y="62.0" width="150" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="1170.0" y="82.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Assembly</text><text x="1170.0" y="98.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">edge trim, recolour,</text><text x="1170.0" y="112.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">merge all layers</text>
+<line x1="1170.0" y1="124.0" x2="1170.0" y2="213.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="1095" y="216.0" width="150" height="60" rx="8" fill="none" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="4 3"/><text x="1170.0" y="236.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">3DGS scene</text><text x="1170.0" y="252.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">scene.ply, 2.5–3.2 M</text><text x="1170.0" y="266.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">Gaussians</text>
+<line x1="1170.0" y1="278.0" x2="1170.0" y2="367.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="1095" y="370.0" width="150" height="60" rx="8" fill="none" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="4 3"/><text x="1170.0" y="390.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Drag viewer</text><text x="1170.0" y="406.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">yaw ±28°, pitch ±12°,</text><text x="1170.0" y="420.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">SHARP side by side</text>
+<line x1="1023" y1="246.0" x2="1083" y2="246.0" stroke="currentColor" stroke-width="2" marker-end="url(#ar)"/>
+<text x="1053.0" y="237.0" text-anchor="middle" font-size="10.5" fill="currentColor" fill-opacity="0.75">new</text>
+<text x="1053.0" y="263.0" text-anchor="middle" font-size="10.5" fill="currentColor" fill-opacity="0.75">Gaussians</text>
+<rect x="208" y="460" width="26" height="16" rx="4" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45"/>
+<text x="242" y="473" font-size="12" fill="currentColor">Pretrained model, used as released</text>
+<rect x="497" y="460" width="26" height="16" rx="4" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/>
+<text x="531" y="473" font-size="12" fill="currentColor">Module written in this work (training-free)</text>
+<rect x="860" y="460" width="26" height="16" rx="4" fill="none" stroke="currentColor" stroke-opacity="0.45" stroke-dasharray="4 3"/>
+<text x="894" y="473" font-size="12" fill="currentColor">Output</text>
+</svg></div>
+<p class="status">報告草稿第一版：盡量列出全部內容，之後再篩選成 IEEE 英文版。紅框標記是待決定或待補的項目。</p>
+</div></header>
+<nav aria-label="章節"><div class="row"><a href="#_1">摘要</a><a href="#1">1. 引言</a><a href="#2">2. 相關研究</a><a href="#3">3. 方法</a><a href="#4">4. 實驗</a><a href="#5">5. 版本演進</a><a href="#6">6. 討論</a><a href="#7">7. 相關實驗與替代方案</a><a href="#8">8. 未來方向</a><a href="#9-demo">9. Demo</a><a href="#10">10. 程式與模型來源（貢獻表草稿）</a><a href="#_2">參考文獻（主要，待補齊）</a><a href="#11_1">11. 待決定事項</a><a href="#_3">圖表清單</a></div></nav>
+<main><div class="text"><h2 id="_1">摘要</h2>
+<p><strong>問題</strong></p>
+<ul>
+<li>SHARP（Mescheder et al., ICLR 2026）可在一秒內把單張照片轉成 3D 高斯場景（3D Gaussian Splatting, 3DGS），而且原視角非常清晰。</li>
+<li>但它只重建照片看得到的表面。相機一轉動，就會露出物件後方、畫面外圈與物件側面的空缺。</li>
+<li>測試照片轉到 yaw ±28° 時，有 11–32% 的像素完全沒有內容。</li>
+</ul>
+<p><strong>方法：v3，一個不需重新訓練的流程</strong></p>
+<ul>
+<li>先用視覺語言模型（VLM）解析場景，並用幾何檢查確認每個標籤。</li>
+<li>SHARP 只執行一次，再把場景拆成物件層與背景層。</li>
+<li>以幾何規則維持物件的骨架：圓形保持圓，直立物件保持直立。</li>
+<li>物件後方由「物件移除背景板」補上，畫面外圈由兩圈外擴生成補上，物件側面在 ±25° 視角下局部重畫。</li>
+<li>所有生成內容的深度都透過「深度比例場」接回原場景，並限制生成內容不得比真實內容更靠近相機。</li>
+<li>生成模型全部使用 4-bit 量化（SVDQuant）與蒸餾版本，流程可在 16 GB 顯示卡上完整執行。</li>
+</ul>
+<p><strong>結果</strong></p>
+<ul>
+<li>9 張測試照片在 yaw ±28° 時，未覆蓋像素降到 0–4%。</li>
+<li>原視角與 SHARP 的平均差異為 0.18–1.18 / 255（9 張中的 8 張；機車 3.28）。</li>
+<li>一張新照片冷啟動約 4 分鐘，其中模型載入約 2 分鐘。</li>
+</ul>
+<p><strong>尚未解決</strong></p>
+<ul>
+<li>物件內部的深度撕裂。</li>
+<li>動物身體、車子另一側等「照片完全沒拍到的物件部分」。</li>
+</ul>
+<hr />
+<h2 id="1">1. 引言</h2>
+<h3 id="11">1.1 背景與動機</h3>
+<ul>
+<li>單張照片轉 3D 的方法大致分成兩類：<ul>
+<li><strong>前饋式重建</strong>（SHARP、Flash3D 等）：速度快（秒級），保留照片細節；但只重建可見表面，轉動後空缺明顯。</li>
+<li><strong>生成式方法</strong>（影片擴散、多視角擴散、3D 世界生成）：會補出看不到的部分；但通常要分鐘級時間、24 GB 以上的顯存，而且會改動原照片內容。</li>
+</ul>
+</li>
+<li>本工作的定位是：<strong>保留 SHARP 的清晰度與原視角，只用生成模型補 SHARP 沒有的部分</strong>。生成模型不負責重建，只負責補缺。</li>
+</ul>
+<h3 id="12">1.2 問題定義</h3>
+<ul>
+<li><strong>輸入：</strong> 一張照片，有 EXIF 焦距時使用。</li>
+<li><strong>輸出：</strong> 一份 3DGS 場景，使用者可以自由拖曳視角。</li>
+<li><strong>評估範圍：</strong> yaw ±28°、pitch ±12°，以重力方向為垂直軸。</li>
+<li><strong>品質要求</strong>（以拖曳比較頁的人工檢視為主）：<ol>
+<li>不出現黑洞、漂浮碎點、針狀拉絲；</li>
+<li>物件保持骨架：圓的保持圓、直的保持直；轉動時是物件在轉，而不是被拉伸；</li>
+<li>背景連續，沒有接縫、色差，也沒有補出不合理的物件；</li>
+<li>細節維持清晰；</li>
+<li>0° 視角與 SHARP 相同。</li>
+</ol>
+</li>
+<li><strong>資源限制：</strong> 單張 16 GB GPU，不重新訓練任何模型；單張時間目標在 4 分鐘以內。</li>
+</ul>
+<h3 id="13-34">1.3 貢獻〔待決定：取 3–4 點〕</h3>
+<ol>
+<li><strong>分層補全流程：</strong> 只執行一次 SHARP，把場景拆成物件層與背景層，分別用背景板、外擴邊界、側面重畫補全，避免逐視角補圖造成的跨視角不一致。</li>
+<li><strong>生成內容的深度接合：</strong> 生成畫布的深度只取相對形狀，再用由已知深度延伸出的比例場（調和插值）接回原場景；另加深度下限：生成內容不得比真實內容最近處的 0.8 倍更近。</li>
+<li><strong>以 VLM 標籤加幾何驗證驅動的骨架規則：</strong><ul>
+<li>圓盤由橢圓擬合還原圓的法向；直立物件的軸對齊 GeoCalib 估出的重力方向。</li>
+<li>所有修正都只沿每個點自己的視線方向移動，因此 0° 視角不變。</li>
+</ul>
+</li>
+<li><strong>16 GB 顯卡上的加速：</strong> 4-bit SVDQuant、first-block cache、8 步蒸餾編輯模型、單一行程與背景板快取。<ul>
+<li>單張從頭到尾的時間由 4.4 分鐘降到 2.2–2.7 分鐘（不含首次模型載入）。</li>
+</ul>
+</li>
+</ol>
+<hr />
+<h2 id="2">2. 相關研究</h2>
+<h3 id="21-3dgs">2.1 前饋式單張 3DGS</h3>
+<ul>
+<li><strong>SHARP（本工作的基礎論文，Mescheder et al., <em>Sharp Monocular View Synthesis in Less Than a Second</em>, ICLR 2026）：</strong> 由單張照片直接預測約 120 萬個高斯，約 1 秒完成，原視角清晰；只重建可見表面。論文報告 LPIPS 比先前最佳方法低 25–34%，合成時間快三個數量級。</li>
+<li><strong>Flash3D：</strong> 同類方法，訓練資料以室內為主。</li>
+<li><strong>Depth Anything 3：</strong> 主要預測深度與姿態，附帶 3DGS 預測分支。</li>
+<li><strong>SplatAnything、InfiniSplat：</strong> 2026 年的同類方法，論文中與 SHARP 比較。</li>
+<li>這類方法的共同限制是<strong>不補看不到的部分</strong>，這正是本工作要處理的問題。</li>
+</ul>
+<h3 id="22">2.2 生成式場景與新視角</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th style="text-align: left;">類型</th>
+<th style="text-align: left;">代表方法</th>
+<th style="text-align: left;">與本工作的關係</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">影片／新視角擴散</td>
+<td style="text-align: left;">Stable Virtual Camera（SEVA）、ViewCrafter、GEN3C</td>
+<td style="text-align: left;">輸出固定路徑的影片，不是可自由轉動的 3D；實測在 17° 時人臉已被重畫（§7.6）</td>
+</tr>
+<tr>
+<td style="text-align: left;">3D 世界生成</td>
+<td style="text-align: left;">FlashWorld、WonderWorld、HunyuanWorld-Voyager、Lyra 2.0、HY-World 2.0</td>
+<td style="text-align: left;">會補看不到的地方；多數需要 24–80 GB 顯存，16 GB 卡無法執行或未驗證</td>
+</tr>
+<tr>
+<td style="text-align: left;">物件級 3D</td>
+<td style="text-align: left;">TRELLIS、Hunyuan3D 2、Zero123++、TripoSR、LGM</td>
+<td style="text-align: left;">只處理去背的單一物件，沒有背景，姿態與光影難以和照片對齊</td>
+</tr>
+<tr>
+<td style="text-align: left;">分層深度補圖</td>
+<td style="text-align: left;">3D Photography（Shih et al., CVPR 2020）</td>
+<td style="text-align: left;">分層＋邊界補圖的概念相近；本工作改用 3DGS 與現代擴散補圖，並加入幾何規則</td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="23">2.3 使用的預訓練模型</h3>
+<ul>
+<li><strong>場景解析：</strong> Qwen3.5-4B（VLM）。</li>
+<li><strong>遮罩：</strong> SAM 2.1。</li>
+<li><strong>重力：</strong> GeoCalib。</li>
+<li><strong>預填：</strong> LaMa。</li>
+<li><strong>補圖：</strong><ul>
+<li>FLUX.1 Fill [dev]，透過 nunchaku 以 SVDQuant 4-bit 執行；</li>
+<li>Qwen-Image-Edit-2509 Lightning（8 步蒸餾），同樣以 SVDQuant 4-bit 執行；文字編碼器取自 Qwen-Image-Edit-2511 4-bit。</li>
+</ul>
+</li>
+</ul>
+<hr />
+<h2 id="3">3. 方法</h2>
+<figure class="plate"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1265 500" role="img" class="pipe" font-family="DejaVu Sans, Helvetica, Arial, sans-serif" aria-label="Pipeline: a single photo goes through scene analysis, one SHARP pass with object separation and skeleton rules, generative completion of hidden background, borders and sides, and is assembled into one 3D Gaussian scene.">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+<rect x="14" y="190" width="136" height="112" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45"/>
+<path d="M32,270 L66,232 L90,256 L108,240 L136,270 z" fill="currentColor" fill-opacity="0.25"/>
+<circle cx="118" cy="218" r="9" fill="#257de0" fill-opacity="0.6"/>
+<text x="82.0" y="290" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Single photo</text>
+<text x="82.0" y="320" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">+ EXIF focal length</text>
+<rect x="200" y="16" width="221" height="422" rx="12" fill="currentColor" fill-opacity="0.025" stroke="currentColor" stroke-opacity="0.12"/>
+<text x="310.5" y="40" text-anchor="middle" font-size="14.5" font-weight="700" fill="currentColor">Scene analysis</text>
+<rect x="208" y="62.0" width="205" height="60" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/><text x="310.5" y="82.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">VLM scene parse</text><text x="310.5" y="98.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">Qwen3.5-4B: objects, shape</text><text x="310.5" y="112.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">class, support, background</text>
+<line x1="310.5" y1="124.0" x2="310.5" y2="136.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="208" y="139.0" width="205" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="310.5" y="159.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Label checks</text><text x="310.5" y="175.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">every VLM label verified</text><text x="310.5" y="189.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">by a geometric test</text>
+<line x1="310.5" y1="201.0" x2="310.5" y2="213.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="208" y="216.0" width="205" height="60" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/><text x="310.5" y="236.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Masks</text><text x="310.5" y="252.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">SAM 2.1 Hiera-L, one</text><text x="310.5" y="266.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">mask per parsed object</text>
+<line x1="310.5" y1="278.0" x2="310.5" y2="290.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="208" y="293.0" width="205" height="60" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/><text x="310.5" y="313.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Gravity</text><text x="310.5" y="329.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">GeoCalib vertical</text><text x="310.5" y="343.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">direction and roll</text>
+<line x1="310.5" y1="355.0" x2="310.5" y2="367.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="208" y="370.0" width="205" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="310.5" y="390.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Camera plan</text><text x="310.5" y="406.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">pivot ≤ 1.5 × nearest depth,</text><text x="310.5" y="420.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">arc about the gravity axis</text>
+<line x1="154" y1="246.0" x2="196" y2="246.0" stroke="currentColor" stroke-width="2" marker-end="url(#ar)"/>
+<rect x="489" y="16" width="221" height="422" rx="12" fill="currentColor" fill-opacity="0.025" stroke="currentColor" stroke-opacity="0.12"/>
+<text x="599.5" y="40" text-anchor="middle" font-size="14.5" font-weight="700" fill="currentColor">Geometry (one SHARP pass)</text>
+<rect x="497" y="62.0" width="205" height="60" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/><text x="599.5" y="82.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">SHARP</text><text x="599.5" y="98.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">photo → 1.2 M Gaussians</text><text x="599.5" y="112.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">in about 1 s</text>
+<line x1="599.5" y1="124.0" x2="599.5" y2="161.66666666666666" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="497" y="164.66666666666666" width="205" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="599.5" y="184.66666666666666" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Object separation</text><text x="599.5" y="200.66666666666666" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">per-object layers, hidden</text><text x="599.5" y="214.66666666666666" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">background split off</text>
+<line x1="599.5" y1="226.66666666666666" x2="599.5" y2="264.3333333333333" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="497" y="267.3333333333333" width="205" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="599.5" y="287.3333333333333" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Skeleton rules</text><text x="599.5" y="303.3333333333333" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">circles stay round, upright</text><text x="599.5" y="317.3333333333333" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">parts follow gravity</text>
+<line x1="599.5" y1="329.3333333333333" x2="599.5" y2="367.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="497" y="370.0" width="205" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="599.5" y="390.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Back layers</text><text x="599.5" y="406.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">silhouette backing,</text><text x="599.5" y="420.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">ghost-copy removal</text>
+<line x1="425" y1="246.0" x2="485" y2="246.0" stroke="currentColor" stroke-width="2" marker-end="url(#ar)"/>
+<text x="455.0" y="237.0" text-anchor="middle" font-size="10.5" fill="currentColor" fill-opacity="0.75">masks,</text>
+<text x="455.0" y="263.0" text-anchor="middle" font-size="10.5" fill="currentColor" fill-opacity="0.75">labels, arc</text>
+<rect x="778" y="16" width="241" height="422" rx="12" fill="currentColor" fill-opacity="0.025" stroke="currentColor" stroke-opacity="0.12"/>
+<text x="898.5" y="40" text-anchor="middle" font-size="14.5" font-weight="700" fill="currentColor">Generative completion</text>
+<rect x="786" y="62.0" width="225" height="60" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/><text x="898.5" y="82.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Object-removal plate</text><text x="898.5" y="98.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">Qwen-Image-Edit-2509</text><text x="898.5" y="112.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">Lightning, 4-bit, 8 steps</text>
+<line x1="898.5" y1="124.0" x2="898.5" y2="136.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="786" y="139.0" width="225" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="898.5" y="159.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Plate lift</text><text x="898.5" y="175.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">harmonic depth membrane,</text><text x="898.5" y="189.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">colour from the plate</text>
+<line x1="898.5" y1="201.0" x2="898.5" y2="213.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="786" y="216.0" width="225" height="60" rx="8" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2"/><text x="898.5" y="236.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Border expansion</text><text x="898.5" y="252.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">FLUX.1 Fill, 4-bit,</text><text x="898.5" y="266.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">two rings (1280 / 1536 px)</text>
+<line x1="898.5" y1="278.0" x2="898.5" y2="290.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="786" y="293.0" width="225" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="898.5" y="313.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Border lift</text><text x="898.5" y="329.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">SHARP × depth-ratio field,</text><text x="898.5" y="343.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">depth ≥ 0.8 × nearest real</text>
+<line x1="898.5" y1="355.0" x2="898.5" y2="367.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="786" y="370.0" width="225" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="898.5" y="390.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Side fill</text><text x="898.5" y="406.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">object sides filled</text><text x="898.5" y="420.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">in views at ±25°</text>
+<line x1="714" y1="246.0" x2="774" y2="246.0" stroke="currentColor" stroke-width="2" marker-end="url(#ar)"/>
+<text x="744.0" y="237.0" text-anchor="middle" font-size="10.5" fill="currentColor" fill-opacity="0.75">layers,</text>
+<text x="744.0" y="263.0" text-anchor="middle" font-size="10.5" fill="currentColor" fill-opacity="0.75">renders</text>
+<rect x="1087" y="16" width="166" height="422" rx="12" fill="currentColor" fill-opacity="0.025" stroke="currentColor" stroke-opacity="0.12"/>
+<text x="1170.0" y="40" text-anchor="middle" font-size="14.5" font-weight="700" fill="currentColor">Output</text>
+<rect x="1095" y="62.0" width="150" height="60" rx="8" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/><text x="1170.0" y="82.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Assembly</text><text x="1170.0" y="98.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">edge trim, recolour,</text><text x="1170.0" y="112.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">merge all layers</text>
+<line x1="1170.0" y1="124.0" x2="1170.0" y2="213.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="1095" y="216.0" width="150" height="60" rx="8" fill="none" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="4 3"/><text x="1170.0" y="236.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">3DGS scene</text><text x="1170.0" y="252.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">scene.ply, 2.5–3.2 M</text><text x="1170.0" y="266.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">Gaussians</text>
+<line x1="1170.0" y1="278.0" x2="1170.0" y2="367.0" stroke="currentColor" stroke-opacity="0.6" stroke-width="1.3" marker-end="url(#ar)"/>
+<rect x="1095" y="370.0" width="150" height="60" rx="8" fill="none" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.2" stroke-dasharray="4 3"/><text x="1170.0" y="390.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="currentColor">Drag viewer</text><text x="1170.0" y="406.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">yaw ±28°, pitch ±12°,</text><text x="1170.0" y="420.0" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.75">SHARP side by side</text>
+<line x1="1023" y1="246.0" x2="1083" y2="246.0" stroke="currentColor" stroke-width="2" marker-end="url(#ar)"/>
+<text x="1053.0" y="237.0" text-anchor="middle" font-size="10.5" fill="currentColor" fill-opacity="0.75">new</text>
+<text x="1053.0" y="263.0" text-anchor="middle" font-size="10.5" fill="currentColor" fill-opacity="0.75">Gaussians</text>
+<rect x="208" y="460" width="26" height="16" rx="4" fill="currentColor" fill-opacity="0.04" stroke="currentColor" stroke-opacity="0.45"/>
+<text x="242" y="473" font-size="12" fill="currentColor">Pretrained model, used as released</text>
+<rect x="497" y="460" width="26" height="16" rx="4" fill="#257de0" fill-opacity="0.10" stroke="#257de0" stroke-width="1.6"/>
+<text x="531" y="473" font-size="12" fill="currentColor">Module written in this work (training-free)</text>
+<rect x="860" y="460" width="26" height="16" rx="4" fill="none" stroke="currentColor" stroke-opacity="0.45" stroke-dasharray="4 3"/>
+<text x="894" y="473" font-size="12" fill="currentColor">Output</text>
+</svg><figcaption>圖 1：v3 流程。灰框是直接使用的預訓練模型，藍框是本工作撰寫的模組（不需要訓練）。</figcaption></figure>
+<h3 id="31">3.1 場景解析與相機規劃</h3>
+<p><strong>VLM 解析</strong></p>
+<ul>
+<li>Qwen3.5-4B 列出：物件名稱、形狀類別（圓、扁平、細長、直立、剛體與否）、支撐面，以及畫面外可能延伸的內容。</li>
+<li><strong>每個 VLM 標籤都要通過對應的幾何檢查才採用</strong>，例如標成「圓」的物件，遮罩必須能擬合成橢圓。</li>
+<li>理由：VLM 對「這是什麼」很可靠，但對幾何屬性常常猜錯。</li>
+</ul>
+<p><strong>遮罩與重力</strong></p>
+<ul>
+<li>SAM 2.1 依解析結果產生物件遮罩。</li>
+<li>GeoCalib 估出重力方向與相機滾轉。</li>
+</ul>
+<p><strong>相機規劃</strong></p>
+<ul>
+<li>相機沿以重力為軸的圓弧移動，物件看起來是在轉動，而不是被拉伸。</li>
+<li><strong>轉動中心的限制：</strong> 中心到相機的距離 ≤ 1.5 × z₅，z₅ 是 SHARP 高斯深度的第 5 百分位。<ul>
+<li><strong>理由：</strong> 若轉動中心遠在近景之後，相機在 ±28° 時會實際平移穿過近處表面，近處的牆或肩膀就會蓋滿畫面。</li>
+<li>廚房照片的中心距離比由 7.07 降到 4.0，雨傘照片由 2.78 降到 1.2；戶外主體照片不受影響（比值 1.1）。</li>
+<li>比較時 SHARP 也使用同一個轉動中心，確保公平。</li>
+</ul>
+</li>
+</ul>
+<h3 id="32-sharp">3.2 一次 SHARP 與物件分層</h3>
+<p><strong>SHARP 只執行一次</strong></p>
+<ul>
+<li>原照片只預測一次，之後所有步驟都在這份高斯上操作。</li>
+</ul>
+<p><strong>物件選取</strong></p>
+<ul>
+<li>條件：轉到 25° 時，後方露出的寬度夠大，而且輪廓至少 20% 位於其他內容之前。</li>
+<li>不符合條件的物件（例如貼在牆上的門）留在背景層。</li>
+</ul>
+<p><strong>分層</strong></p>
+<ul>
+<li>選中的物件拆成獨立的層。</li>
+<li>物件後方被擋住、但 SHARP 仍然預測了的點（隱藏背景），另外分出，由背景板接手。</li>
+<li>SHARP 的第二層高斯常在物件後方留下一份半透明的物件殘影副本；這一層會被移除（R11）。</li>
+</ul>
+<h3 id="33-vlm">3.3 骨架規則（幾何先驗，只在 VLM 標籤通過檢查時啟用）</h3>
+<p><strong>共同約束</strong></p>
+<ul>
+<li>每個點只沿自己的相機視線移動，而且移動量是視線方向的連續函數。</li>
+<li>因此 0° 的影像不變，相鄰點也不會被拉開。</li>
+</ul>
+<p><strong>圓盤</strong>（例如水車的輪子）</p>
+<ul>
+<li>0° 遮罩擬合成橢圓。圓在投影下是橢圓，可以反推出兩個候選法向，取較接近 SHARP 自己擬合平面的那一個。</li>
+<li>輪緣貼回這個平面；內部的起伏保留原本的比例。</li>
+<li>防呆條件：橢圓與遮罩的 IoU &gt; 0.85，且與原平面的夾角 &lt; 30°。</li>
+</ul>
+<p><strong>直立物件</strong>（例如柱子、水管）</p>
+<ul>
+<li>條件：細長，次大與最大奇異值的比 &lt; 0.5，而且軸與重力的夾角在 45° 以內。</li>
+<li>以下端（接觸點）為支點，把軸轉到和重力平行。</li>
+<li>被畫框上緣切到、但下端在畫面內的剛體，也套用這條規則（R18 加入）。</li>
+</ul>
+<p><strong>成員判定</strong></p>
+<ul>
+<li>只移動物件自己的點：條件是在遮罩內，且在物件深度帶內（中位前景深度的 0.85–1.18 倍）。</li>
+<li>早期版本會連帶移動旁邊物件的點，造成水車外殼破裂（R08 修正）。</li>
+</ul>
+<p><strong>實測</strong></p>
+<ul>
+<li>水車的水管由偏離重力 34.6° 修正到 4.6°。</li>
+<li>貓雕像旁的柱子由 17.2° 修正到 1.4°。</li>
+</ul>
+<h3 id="34">3.4 物件移除背景板（物件後方）</h3>
+<p><strong>生成背景板</strong></p>
+<ul>
+<li>把選中的物件名稱交給 Qwen-Image-Edit 移除，得到同一視角、沒有這些物件的背景板。</li>
+</ul>
+<p><strong>對齊與色調</strong></p>
+<ul>
+<li>用 ECC 對齊，修正生成造成的微小位移。</li>
+<li>再修正低頻色調漂移，讓背景板與照片一致。</li>
+</ul>
+<p><strong>抬升到 3D</strong></p>
+<ul>
+<li>背景板只用在物件後方，深度由周圍背景延伸。</li>
+<li>做法是以周圍背景的深度為邊界條件，解 Laplace 方程式（調和插值，類似一張橡皮膜），得到平滑接合的深度；顏色取自背景板。</li>
+</ul>
+<p><strong>快取</strong></p>
+<ul>
+<li>背景板以「照片＋物件名稱」為鍵快取，同一張照片重跑時不必重新生成。</li>
+</ul>
+<h3 id="35">3.5 背面層與側面補圖</h3>
+<p><strong>背面層</strong></p>
+<ul>
+<li>物件輪廓的背面補一層薄的背襯，避免轉動時從物件邊緣看穿到後方背景。</li>
+</ul>
+<p><strong>側面補圖</strong></p>
+<ul>
+<li>在 ±25° 視角下，找出背面層成為可見表面的區域。</li>
+<li>用 FLUX Fill 局部重畫，強度 0.65，只重畫部分去噪步數。</li>
+<li>重畫結果投影回背面層，作為側面的顏色。</li>
+</ul>
+<p><strong>限制</strong></p>
+<ul>
+<li>背面層厚度有上限（40 px），所以只能補「輪廓附近」的側面。</li>
+<li>照片完全沒拍到的身體或另一側，這一步補不出來。</li>
+</ul>
+<h3 id="36">3.6 邊界擴展與深度接合（畫面外圈）</h3>
+<p><strong>兩圈外擴</strong></p>
+<ul>
+<li><strong>第一圈：</strong> 外擴比例（寬／高）0.40 / 0.30，長邊 1280 px 生成。</li>
+<li><strong>第二圈：</strong> 外擴比例 0.95 / 0.60，長邊 1536 px 生成。</li>
+<li>prompt 由 VLM 對畫面四邊外可能延伸內容的描述組成（例如「左側是樹林」）。</li>
+</ul>
+<p><strong>深度比例場</strong></p>
+<ul>
+<li>外擴畫布交給 SHARP 預測一次。畫布深度與原場景的尺度不同，所以只取它的相對形狀。</li>
+<li>定義 r(x) = z_scene(x) / z_canvas(x)：在原照片範圍內已知，往外圈以調和插值延伸。</li>
+<li>新點的深度為 z = r(x) · z_canvas(x)。這樣接縫處連續，外圈也保留生成內容自己的起伏。</li>
+</ul>
+<p><strong>深度下限</strong></p>
+<ul>
+<li>生成內容的深度不得小於照片內容第 1 百分位深度的 0.8 倍。</li>
+<li>理由：生成內容如果比真實內容更近，轉動時會變成擋在鏡頭前的大塊斑。</li>
+<li>加上這條之後，9 張照片在所有視角下的「近處遮蓋」比例都降到 0%。改善前：貓 60%、車 55%、廚房 6.5%。</li>
+</ul>
+<p><strong>色調</strong></p>
+<ul>
+<li>低頻色調跟隨背景板邊緣顏色的延伸；FLUX 保留高頻細節。</li>
+<li>修正權重隨距離指數衰減，L = 0.35 × 照片長邊。</li>
+<li>外擴邊緣的暗角會被移除（R17）。</li>
+<li>幾何從未經色調修正的原始畫布抬升，色調差異之後才加到點上，避免色調修正改變 SHARP 預測的深度（R07）。</li>
+</ul>
+<h3 id="37">3.7 組裝</h3>
+<p><strong>照片邊緣的溢出修剪</strong></p>
+<ul>
+<li>SHARP 在照片邊緣常把點往外拉成弧形或碎點，這些點會被修剪。</li>
+<li>修剪前會先檢查：若修剪後會露出洞，就保留原本的點（R12b）。</li>
+</ul>
+<p><strong>合併</strong></p>
+<ul>
+<li>合併物件層、背景板層、背面層、邊界層，輸出標準 3DGS PLY。</li>
+</ul>
+<h3 id="38">3.8 加速</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th style="text-align: left;">項目</th>
+<th style="text-align: left;">做法</th>
+<th style="text-align: left;">效果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">FLUX Fill</td>
+<td style="text-align: left;">SVDQuant FP4（nunchaku）＋ first-block cache（門檻 0.12）</td>
+<td style="text-align: left;">邊界補圖快 3–6 倍，細節看不出差異</td>
+</tr>
+<tr>
+<td style="text-align: left;">物件移除</td>
+<td style="text-align: left;">Qwen-Image-Edit-2509 Lightning 8 步，FP4</td>
+<td style="text-align: left;">取代 16 步 NF4（72 s）；6 張背景板中 3 張變好、1 張變差</td>
+</tr>
+<tr>
+<td style="text-align: left;">流程</td>
+<td style="text-align: left;">單一行程，模型只載入一次，分階段載入與釋放</td>
+<td style="text-align: left;">避免 16 GB 顯存溢出</td>
+</tr>
+<tr>
+<td style="text-align: left;">快取</td>
+<td style="text-align: left;">解析、相機、SHARP、背景板都可快取</td>
+<td style="text-align: left;">重跑同一批照片時每張約 40 秒</td>
+</tr>
+<tr>
+<td style="text-align: left;">總計</td>
+<td style="text-align: left;"></td>
+<td style="text-align: left;">單張從頭到尾：4.4 分鐘 → 2.2–2.7 分鐘（不含首次載入）</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2 id="4">4. 實驗</h2>
+<h3 id="41">4.1 設定</h3>
+<p><strong>測試照片（9 張）</strong></p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th style="text-align: left;">類型</th>
+<th style="text-align: left;">照片</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">戶外主體</td>
+<td style="text-align: left;">水車、鳥居、霧中的馬</td>
+</tr>
+<tr>
+<td style="text-align: left;">室內</td>
+<td style="text-align: left;">廚房</td>
+</tr>
+<tr>
+<td style="text-align: left;">人群與透明物</td>
+<td style="text-align: left;">雨傘</td>
+</tr>
+<tr>
+<td style="text-align: left;">剛體</td>
+<td style="text-align: left;">機車、車</td>
+</tr>
+<tr>
+<td style="text-align: left;">動物</td>
+<td style="text-align: left;">貓雕像、狗</td>
+</tr>
+</tbody>
+</table></div>
+<p><mark class="todo">待補</mark>照片來源與授權標註。</p>
+<p><strong>比較對象</strong></p>
+<ul>
+<li><strong>SHARP 原版：</strong> 使用同一組相機與同一個轉動中心。</li>
+<li><strong>本系列的 v1、v2b：</strong> 只有部分照片有結果。</li>
+</ul>
+<p><strong>相機設定</strong></p>
+<ul>
+<li>yaw −28°～+28°，每 4° 一格，共 15 格。</li>
+<li>pitch −12°～+12°，每 4° 一格，共 7 格。</li>
+</ul>
+<p><strong>指標</strong></p>
+<ul>
+<li><strong>未覆蓋像素比例：</strong> 累積不透明度 &lt; 0.5 的像素比例，也就是黑洞。</li>
+<li><strong>0° 差異：</strong> 與 SHARP 0° 渲染的平均 RGB 絕對差，範圍 0–255。</li>
+<li><strong>時間：</strong> RTX 5070 Ti 16 GB。</li>
+<li><strong>主要依據是拖曳比較頁的人工檢視。</strong> 指標只量得到黑洞，量不到拉伸、接縫或不合理內容（見 §6.2）。</li>
+</ul>
+<h3 id="42">4.2 定性結果</h3>
+<figure class="plate"><img src="figures/fig_qualitative.jpg" alt="Qualitative" loading="lazy"><figcaption>圖 2：7 張照片在 yaw ±28° 的比較。SHARP 的黑色區域是完全沒有內容的地方。</figcaption></figure>
+<figure class="plate"><img src="figures/fig_diagonal_views.jpg" alt="Diagonal" loading="lazy"><figcaption>圖 3：斜角視角（yaw ±28° 搭配 pitch ±12°），這是最難的情況。</figcaption></figure>
+<h3 id="43">4.3 定量結果</h3>
+<figure class="plate"><img src="figures/fig_uncovered_vs_yaw.png" alt="Uncovered vs yaw" loading="lazy"><figcaption>圖 4：未覆蓋像素比例隨 yaw 的變化（pitch 0°）。線是 9 張照片的平均，色帶是最小值到最大值。</figcaption></figure>
+<figure class="plate"><img src="figures/fig_uncovered_per_photo.png" alt="Uncovered per photo" loading="lazy"><figcaption>圖 5：每張照片在 |yaw| = 28° 時，3 個 pitch 中最差的視角。v1、v2b 只有部分照片有結果。</figcaption></figure>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th style="text-align: left;"></th>
+<th style="text-align: center;">SHARP</th>
+<th style="text-align: center;">v3</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">±28°，pitch 0°</td>
+<td style="text-align: center;">10.6–31.9%</td>
+<td style="text-align: center;">0.0–4.0%</td>
+</tr>
+<tr>
+<td style="text-align: left;">±16°，pitch 0°</td>
+<td style="text-align: center;">1.5–15.5%</td>
+<td style="text-align: center;">0.0–1.7%</td>
+</tr>
+<tr>
+<td style="text-align: left;">±28° 搭配 ±12°（最差）</td>
+<td style="text-align: center;">12.8–43.4%</td>
+<td style="text-align: center;">0.0–6.3%</td>
+</tr>
+<tr>
+<td style="text-align: left;">45 個視角平均</td>
+<td style="text-align: center;">2.9–18.1%</td>
+<td style="text-align: center;">0.0–0.8%</td>
+</tr>
+<tr>
+<td style="text-align: left;">0° 差異（/255）</td>
+<td style="text-align: center;">0</td>
+<td style="text-align: center;">0.18–1.18；機車 3.28</td>
+</tr>
+<tr>
+<td style="text-align: left;">高斯數量</td>
+<td style="text-align: center;">1.18 M</td>
+<td style="text-align: center;">2.49–3.23 M</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>觀察</strong></p>
+<ul>
+<li>未覆蓋比例最高的是貓雕像（最差視角 6.3%），其次是雨傘（5.0%）與廚房（3.6%），都出現在斜角視角。</li>
+<li><strong>v1、v2b 在 pitch ±12° 的斜角視角，未覆蓋比例反而高於 SHARP。</strong> 推測與它們只針對 pitch 0° 的視角補圖有關<mark class="todo">待確認</mark>。</li>
+</ul>
+<h3 id="44">4.4 與本系列早期版本比較</h3>
+<figure class="plate"><img src="figures/fig_versions.jpg" alt="Versions" loading="lazy"><figcaption>圖 6：同一組相機下的 SHARP、v1、v2b、v3。</figcaption></figure>
+<ul>
+<li><strong>v1：</strong> 每個視角整張補圖，再估深度放回 3D。外圈常出現矩形邊界與破碎的接縫。</li>
+<li><strong>v2b：</strong> 深度焊接並注入 SHARP，±16° 時大致完整；但 ±28° 時外圈仍有大片空白，馬的照片出現綠色碎點。</li>
+<li><strong>v3：</strong> ±28° 時外圈完整，背景連續。馬的身體仍是照片中胸口的延伸，沒有補出新的身體。</li>
+</ul>
+<h3 id="45">4.5 逐步消融（開發輪次）</h3>
+<figure class="plate"><img src="figures/fig_rounds.jpg" alt="Rounds" loading="lazy"><figcaption>圖 7：同一個視角下，每加入一個模組後的結果。</figcaption></figure>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th style="text-align: left;">輪次</th>
+<th style="text-align: left;">加入的模組</th>
+<th style="text-align: left;">看得到的效果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">R05</td>
+<td style="text-align: left;">分層＋背景板＋兩圈邊界</td>
+<td style="text-align: left;">戶外照片外圈補滿；但室內與人群照片被近處的大片表面蓋住</td>
+</tr>
+<tr>
+<td style="text-align: left;">R07</td>
+<td style="text-align: left;">轉動中心限制；色調改以背景板為參考</td>
+<td style="text-align: left;">室內與人群照片的崩壞消失（改善最大的一步）</td>
+</tr>
+<tr>
+<td style="text-align: left;">R08</td>
+<td style="text-align: left;">骨架規則的成員判定只限物件自己的點</td>
+<td style="text-align: left;">水車外殼完整，水管直立</td>
+</tr>
+<tr>
+<td style="text-align: left;">R12b</td>
+<td style="text-align: left;">照片邊緣溢出修剪，含防洞檢查</td>
+<td style="text-align: left;">馬照片的弧形亮邊、廚房牆上的碎點消失</td>
+</tr>
+<tr>
+<td style="text-align: left;">R16b</td>
+<td style="text-align: left;">生成內容的深度下限</td>
+<td style="text-align: left;">貓與車照片近處的漂浮色塊消失</td>
+</tr>
+<tr>
+<td style="text-align: left;">R17</td>
+<td style="text-align: left;">外擴邊緣去暗角</td>
+<td style="text-align: left;">外圈不再發暗</td>
+</tr>
+<tr>
+<td style="text-align: left;">R18</td>
+<td style="text-align: left;">被畫框上緣切到的剛體也套用直立規則</td>
+<td style="text-align: left;">貓雕像旁的柱子在 ±28° 保持直立</td>
+</tr>
+</tbody>
+</table></div>
+<p><mark class="todo">待決定</mark>論文中是否改用「完整流程、拿掉某個模組」的標準消融格式。需要重跑：拿掉骨架、拿掉轉動中心限制、拿掉深度下限、拿掉背景板。各輪次的結果都還保留，可以直接出圖。</p>
+<h3 id="46">4.6 時間</h3>
+<figure class="plate"><img src="figures/fig_runtime.png" alt="Runtime" loading="lazy"><figcaption>圖 8：一張新照片（4672×7008）冷啟動的各階段時間，總計 244 s。灰色是 SHARP 推論、其他模型載入與存檔。</figcaption></figure>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th style="text-align: left;">情境</th>
+<th style="text-align: left;">每張時間</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">SHARP 本身</td>
+<td style="text-align: left;">約 1.1 s（模型載入 8 s）</td>
+</tr>
+<tr>
+<td style="text-align: left;">v3，新照片、冷啟動（單張）</td>
+<td style="text-align: left;">244 s（模型載入約 2 分鐘）</td>
+</tr>
+<tr>
+<td style="text-align: left;">v3，從頭到尾（舊流程計時；R12b → R16）</td>
+<td style="text-align: left;">4.4 → 2.2–2.7 min</td>
+</tr>
+<tr>
+<td style="text-align: left;">v3，同批重跑（解析、相機、背景板已快取）</td>
+<td style="text-align: left;">約 37–42 s</td>
+</tr>
+<tr>
+<td style="text-align: left;">v2b</td>
+<td style="text-align: left;">約 4 分鐘＋模型載入</td>
+</tr>
+<tr>
+<td style="text-align: left;">SEVA 影片新視角（576×576、20 格）</td>
+<td style="text-align: left;">169 s，而且不是 3D</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2 id="5">5. 版本演進</h2>
+<h3 id="51">5.1 系列版本</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th style="text-align: left;">版本</th>
+<th style="text-align: left;">核心做法</th>
+<th style="text-align: left;">主要問題</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">早期（L5–L10）</td>
+<td style="text-align: left;">新視角渲染 → 2D 補圖 → 估深度放回 3D；嘗試分層與頭部橢球先驗</td>
+<td style="text-align: left;">2D 補圖本身好，放回 3D 後破碎；單一形狀的先驗在其他照片上出錯</td>
+</tr>
+<tr>
+<td style="text-align: left;">v1（L11–L14）</td>
+<td style="text-align: left;">VLM 解析＋幾何驗證；重力與相機弧線；每個視角補圖</td>
+<td style="text-align: left;">外圈矩形邊界，跨視角重影</td>
+</tr>
+<tr>
+<td style="text-align: left;">L15</td>
+<td style="text-align: left;">數十條修正規則（可見度濾波、拉絲移除、直線保持……）</td>
+<td style="text-align: left;">規則之間互相干擾；側面消失；紋理糊</td>
+</tr>
+<tr>
+<td style="text-align: left;">L16</td>
+<td style="text-align: left;">深度焊接、深度注入 SHARP、補圖不看不可靠區域</td>
+<td style="text-align: left;">幾何改善；但多份點雲疊加，中間角度互相穿插</td>
+</tr>
+<tr>
+<td style="text-align: left;">v2b（L19）</td>
+<td style="text-align: left;">L15 融合＋L16 焊接＋非蒸餾生成；物件感知的分段補圖</td>
+<td style="text-align: left;">±16° 可用；±28° 外圈空白；單張 4 分鐘</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>v3（L20）</strong></td>
+<td style="text-align: left;"><strong>一次 SHARP，分層＋背景板＋兩圈邊界＋骨架規則；4-bit 加速</strong></td>
+<td style="text-align: left;"><strong>物件內部撕裂、看不到的物件部分沒有補</strong></td>
+</tr>
+</tbody>
+</table></div>
+<h3 id="52-v3">5.2 v3 開發中放棄的方向</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th style="text-align: left;">方向</th>
+<th style="text-align: center;">嘗試次數</th>
+<th style="text-align: left;">結果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">用 FLUX Fill 直接做背景板（遮罩或色塊）</td>
+<td style="text-align: center;">2</td>
+<td style="text-align: left;">在物件位置補出新物件</td>
+</tr>
+<tr>
+<td style="text-align: left;">Poisson 融合背景板</td>
+<td style="text-align: center;">1</td>
+<td style="text-align: left;">留下暗色汙漬</td>
+</tr>
+<tr>
+<td style="text-align: left;">逐像素的剛體比例修正</td>
+<td style="text-align: center;">1</td>
+<td style="text-align: left;">細長部件被拆散</td>
+</tr>
+<tr>
+<td style="text-align: left;">側面殼層（邊緣色、鏡射色、在 ±25° 用 FLUX 補）</td>
+<td style="text-align: center;">3</td>
+<td style="text-align: left;">梳狀紋、漂浮線條、背景色暗斑</td>
+</tr>
+<tr>
+<td style="text-align: left;">廣義圓柱條帶</td>
+<td style="text-align: center;">1</td>
+<td style="text-align: left;">乾跑時找到的修正量只有 ±0.5%，停止</td>
+</tr>
+<tr>
+<td style="text-align: left;">由背景板擬合背景深度</td>
+<td style="text-align: center;">1</td>
+<td style="text-align: left;">馬的邊緣出現斑點</td>
+</tr>
+<tr>
+<td style="text-align: left;">邊界分塊精修＋分塊抬升（R15）</td>
+<td style="text-align: center;">1</td>
+<td style="text-align: left;">分塊接縫與綠斑，每張多 1.5 分鐘</td>
+</tr>
+<tr>
+<td style="text-align: left;">物件核心／簾幕</td>
+<td style="text-align: center;">3</td>
+<td style="text-align: left;">沒有清楚改善</td>
+</tr>
+<tr>
+<td style="text-align: left;">關閉殘影移除或隱藏背景分離（R18 消融）</td>
+<td style="text-align: center;">1</td>
+<td style="text-align: left;">沒有清楚差異，保留原設定</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<h2 id="6">6. 討論</h2>
+<h3 id="61">6.1 優點</h3>
+<ul>
+<li><strong>保留 SHARP 的長處：</strong><ul>
+<li>0° 幾乎不變，照片內的細節完全來自 SHARP；</li>
+<li>生成內容只出現在 SHARP 沒有資料的地方。</li>
+</ul>
+</li>
+<li><strong>真正的 3D：</strong> 輸出是標準 3DGS 檔，可以任意視角瀏覽，不是固定路徑的影片。</li>
+<li><strong>不需訓練、可替換：</strong><ul>
+<li>每個生成模型都可以單獨更換；開發中曾在 FLUX、Qwen-Image-Edit、Qwen-Image 之間替換比較。</li>
+<li>規則以形狀類別與幾何統計量表示，不針對單張照片調參數。</li>
+</ul>
+</li>
+<li><strong>16 GB 可執行：</strong> 4-bit 量化與分階段載入，峰值約 12 GB。</li>
+<li><strong>失敗時的退化是溫和的：</strong> VLM 標籤沒有通過幾何檢查時，對應的規則不啟用，結果退回接近 SHARP，而不是更差。</li>
+</ul>
+<h3 id="62">6.2 缺點與限制</h3>
+<figure class="plate"><img src="figures/fig_failures.jpg" alt="Failures" loading="lazy"><figcaption>圖 9：主要的失敗類型。</figcaption></figure>
+<ul>
+<li><strong>物件內部的深度撕裂</strong>（狗的下巴、馬的胸口與身體）：<ul>
+<li>來自 SHARP 本身在物件內部的深度斷層；</li>
+<li>v3 只處理物件與背景之間的空缺，不處理物件內部。</li>
+</ul>
+</li>
+<li><strong>照片沒拍到的物件部分</strong>（馬的身體、車子另一側與車頂）：<ul>
+<li>背面層與側面補圖只能補輪廓附近；</li>
+<li>要補完整的另一側，需要物件級的生成（見 §7）。</li>
+</ul>
+</li>
+<li><strong>被遮住的部件</strong>：水車水管被外殼擋住的下段不存在，轉動後看起來和外殼分離。</li>
+<li><strong>多部件物件</strong>：鳥居由多根柱子組成，不符合「單一細長部件」的條件，所以不套用直立規則，大角度時柱子略彎。</li>
+<li><strong>背景板的幻覺</strong>：貓雕像後方補出一條不存在的通道；機車的把手周圍出現樹葉。</li>
+<li><strong>外圈清晰度</strong>：外擴畫布會縮到 SHARP 的輸入解析度，外圈比照片柔。分塊抬升（R15、R18）沒有帶來清楚改善。</li>
+<li><strong>透明物件</strong>：透明雨傘周圍有光暈。</li>
+<li><strong>評估</strong>：沒有真值的照片只能量黑洞比例；拉伸、接縫、幻覺目前靠人工檢視。</li>
+</ul>
+<h3 id="63">6.3 難點分析</h3>
+<ol>
+<li><strong>2D 補圖好，不代表 3D 好。</strong> 補圖結果在該視角看起來正確，放回 3D 後在其他視角可能破碎；問題通常出在深度，而不是補圖本身。</li>
+<li><strong>單張深度的尺度歧義。</strong> 外擴畫布由 SHARP 另外預測，深度尺度與原場景不同；直接使用會形成斷崖，因此改為只取相對形狀，再用比例場接合。</li>
+<li><strong>生成內容的深度要有上下界。</strong> 生成內容沒有真實深度可以參考。太近會擋住鏡頭（R16b 的近處色塊），太遠則會在轉動時拉開縫隙。</li>
+<li><strong>轉動中心的選擇。</strong> 室內場景的近處內容離相機很近；轉動中心若照一般做法放在場景中央，相機在大角度時會穿過近處表面。</li>
+<li><strong>生成模型的幻覺：</strong><ul>
+<li>物件移除模型偶爾補出通道或樹葉；</li>
+<li>外擴模型會把 prompt 中的名詞畫出來；</li>
+<li>背景補圖遇到半個物件時，會再畫一個新的物件。</li>
+</ul>
+</li>
+<li><strong>修改後製時不能破壞 SHARP 的高斯。</strong> 事後移動 SHARP 的點（例如把背景推遠）會讓點變糊、變形。所以所有修正都限制成「沿視線移動」或「只新增點」。</li>
+<li><strong>通用性與單張效果的取捨。</strong> 針對單張照片調參數，通常會讓其他照片變差，因此只保留在整組照片上都不變差的規則。</li>
+<li><strong>評估與觀感不一致。</strong> 黑洞比例、0° PSNR 這類指標，與拖曳時看到的拉伸、接縫、幻覺關聯不大。</li>
+<li><strong>16 GB 的資源限制。</strong> 多個大模型（VLM、SAM、SHARP、FLUX、Qwen-Image-Edit）必須分階段載入與釋放，否則顯存溢出。</li>
+</ol>
+<h3 id="64-3d">6.4 與其他單張轉 3D 方法的比較</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th style="text-align: left;">方法</th>
+<th style="text-align: left;">輸出</th>
+<th style="text-align: center;">可自由轉動</th>
+<th style="text-align: center;">背景</th>
+<th style="text-align: left;">看不到的部分</th>
+<th style="text-align: left;">時間</th>
+<th style="text-align: center;">16 GB 可執行</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">SHARP</td>
+<td style="text-align: left;">3DGS</td>
+<td style="text-align: center;">✓</td>
+<td style="text-align: center;">✓</td>
+<td style="text-align: left;">不補（黑洞）</td>
+<td style="text-align: left;">約 1 s</td>
+<td style="text-align: center;">✓</td>
+</tr>
+<tr>
+<td style="text-align: left;"><strong>v3（本工作）</strong></td>
+<td style="text-align: left;">3DGS</td>
+<td style="text-align: center;">✓</td>
+<td style="text-align: center;">✓</td>
+<td style="text-align: left;">背景與外圈補全；物件側面只補輪廓附近</td>
+<td style="text-align: left;">約 2–4 min</td>
+<td style="text-align: center;">✓</td>
+</tr>
+<tr>
+<td style="text-align: left;">v2b（本系列）</td>
+<td style="text-align: left;">3DGS</td>
+<td style="text-align: center;">✓</td>
+<td style="text-align: center;">✓</td>
+<td style="text-align: left;">補 ±16° 範圍</td>
+<td style="text-align: left;">約 4 min</td>
+<td style="text-align: center;">✓</td>
+</tr>
+<tr>
+<td style="text-align: left;">SEVA（影片擴散）</td>
+<td style="text-align: left;">影片</td>
+<td style="text-align: center;">✗</td>
+<td style="text-align: center;">✓</td>
+<td style="text-align: left;">會補，但會改動原內容</td>
+<td style="text-align: left;">169 s（20 格）</td>
+<td style="text-align: center;">✓（576² 時剛好）</td>
+</tr>
+<tr>
+<td style="text-align: left;">FlashWorld</td>
+<td style="text-align: left;">3DGS</td>
+<td style="text-align: center;">✓</td>
+<td style="text-align: center;">✓</td>
+<td style="text-align: left;">會補</td>
+<td style="text-align: left;">7–9 s（A100）</td>
+<td style="text-align: center;">官方最低 24 GB</td>
+</tr>
+<tr>
+<td style="text-align: left;">GEN3C、Voyager、Lyra 2.0</td>
+<td style="text-align: left;">影片或 3D</td>
+<td style="text-align: center;">部分</td>
+<td style="text-align: center;">✓</td>
+<td style="text-align: left;">會補</td>
+<td style="text-align: left;">分鐘級</td>
+<td style="text-align: center;">✗（43–80 GB）</td>
+</tr>
+<tr>
+<td style="text-align: left;">TRELLIS、Hunyuan3D 2</td>
+<td style="text-align: left;">網格或 3DGS 物件</td>
+<td style="text-align: center;">✓</td>
+<td style="text-align: center;">✗</td>
+<td style="text-align: left;">物件的背面</td>
+<td style="text-align: left;">數十秒</td>
+<td style="text-align: center;">部分可以</td>
+</tr>
+<tr>
+<td style="text-align: left;">Zero123++ 多視角</td>
+<td style="text-align: left;">6 張物件視角</td>
+<td style="text-align: center;">—</td>
+<td style="text-align: center;">✗</td>
+<td style="text-align: left;">物件的背面</td>
+<td style="text-align: left;">數十秒</td>
+<td style="text-align: center;">✓</td>
+</tr>
+</tbody>
+</table></div>
+<ul>
+<li>表中其他方法的時間與顯存來自官方文件或本機實測。<mark class="todo">待補：每格標註來源</mark></li>
+<li><mark class="todo">待決定</mark>是否在相同的 9 張照片上補跑 FlashWorld 等方法，做公平比較。16 GB 能否執行尚未驗證。</li>
+</ul>
+<hr />
+<h2 id="7">7. 相關實驗與替代方案</h2>
+<p>除了主流程以外，還評估過以下幾種補全思路。其中一些來自並行開發的不同設計，這裡依採用狀態分類。</p>
+<h3 id="71">7.1 已採用（選用）：迭代殘洞補圖</h3>
+<ul>
+<li><strong>做法：</strong><ol>
+<li>組裝完成後，渲染 6 個極端視角，找出剩下的黑洞（不透明度 &lt; 0.6）；</li>
+<li>在該視角用 FLUX Fill 補圖，再用 SHARP 在相同焦距下抬升；</li>
+<li>深度由洞邊緣較遠的一側注入，只保留 0° 時看不到的點。</li>
+</ol>
+</li>
+<li><strong>結果（R14）：</strong> 極端視角的黑洞降到 ≤ 0.3%，每張多 70–100 s。</li>
+<li><strong>狀態：</strong> 保留在程式中，<code>L20_RESID=1</code> 開啟，預設關閉。加入深度下限（R16b）之後，主流程的黑洞已在 0–4%，額外的時間不划算。</li>
+</ul>
+<h3 id="72-zero123">7.2 已評估、未採用：多視角擴散補物件側面（Zero123++）</h3>
+<ul>
+<li><strong>做法：</strong><ol>
+<li>取最大的立體物件，用 Zero123++ 生成 6 個視角；</li>
+<li>每個視角各跑一次 SHARP；</li>
+<li>以已知相機姿態對齊，再做受限的 ICP（只允許繞垂直軸旋轉、平移與有界的縮放）；</li>
+<li>去除與原表面重疊 3% 以內的點。</li>
+</ol>
+</li>
+<li><strong>結果（R20，狗、馬、水車）：</strong><ul>
+<li>被畫框切到的動物（只拍到頭），Zero123++ 會生成一隻完整的小動物，尺度與照片不符，最後只補上零碎的片段；</li>
+<li>狗的側面出現抹痕；</li>
+<li>水車因為不符合「最大立體物件 ≥ 2%」的條件而被跳過。</li>
+</ul>
+</li>
+<li><strong>結論：</strong> 這個方法適合完整入鏡、去背後單獨存在的物件；不適合被畫框切到的主體。→ 列入未來方向：需要先判斷物件是否完整入鏡。</li>
+</ul>
+<h3 id="73">7.3 未實作，列入未來方向：遠景層（天空、星空）</h3>
+<ul>
+<li><strong>想法：</strong> 把天空當成遠景層，只隨相機旋轉、不隨相機平移，用單應矩陣 H = K R_t R₀ᵀ K⁻¹ 處理，並用 SAM 2.1 追蹤天際線。</li>
+<li><strong>相關觀察：</strong><ul>
+<li>另一個做法是直接把天空的高斯推遠，結果會變糊。</li>
+<li>這和本工作的發現一致：事後移動 SHARP 的點會破壞它們（R13）。</li>
+</ul>
+</li>
+</ul>
+<h3 id="74">7.4 未採用：限定範圍的拉絲修剪</h3>
+<ul>
+<li><strong>想法：</strong> 只在補圖過的視錐範圍內，刪除長寬比 &gt; 15 或尺寸 &gt; 第 99.5 百分位的高斯。</li>
+<li><strong>狀態：</strong> 主流程的照片邊緣溢出修剪（R12b）已處理大部分拉絲，沒有另外加入。</li>
+</ul>
+<h3 id="75">7.5 已評估、未採用：迭代側面補全與物件重畫</h3>
+<ul>
+<li><strong>迭代側面補全（R19，3 次）：</strong><ul>
+<li>做法：在 ±15°、±28° 渲染 → FLUX 補圖 → 用調和膜深度抬升。</li>
+<li>結果：膜深度太平，補圖又沿用了背景顏色，出現漂浮的草地、天空片與碎點。</li>
+</ul>
+</li>
+<li><strong>物件重畫＋圓柱深度（R21，移植自 L16）：</strong><ul>
+<li>做法：在 ±16° 重畫物件附近，用 SAM 切出部件，以圓柱形深度焊接。</li>
+<li>結果：<ul>
+<li>馬在 +28° 身體較完整，但 −28° 出現條紋與碎片；</li>
+<li>狗的耳朵重複；</li>
+<li>水車把遠處的小樹當成物件，出現暗色斑塊。</li>
+</ul>
+</li>
+<li>結論：好壞參半，未採用。</li>
+</ul>
+</li>
+</ul>
+<figure class="plate"><img src="figures/fig_alternatives.jpg" alt="Alternatives" loading="lazy"><figcaption>圖 10：物件側面的替代做法。四列由上到下：最終版、迭代補圖、多視角擴散、物件重畫。</figcaption></figure>
+<h3 id="76">7.6 其他對照</h3>
+<ul>
+<li><strong>影片新視角（SEVA）：</strong><ul>
+<li>576×576、20 格，169 s，峰值 14.7 GB；</li>
+<li>17° 時人臉已被重畫；</li>
+<li>輸出是固定路徑的影片，不能自由轉動，因此不採用。</li>
+</ul>
+</li>
+<li><strong>物件級 3D（TRELLIS）：</strong><ul>
+<li>用來補物件側面，每個物件 6–20 s；</li>
+<li>貼圖偏糊，和沒有補時看不出差別；</li>
+<li>也無法處理背景。</li>
+</ul>
+</li>
+</ul>
+<hr />
+<h2 id="8">8. 未來方向</h2>
+<ol>
+<li><strong>物件級補全的前置判斷：</strong><ul>
+<li>先判斷物件是否完整入鏡；</li>
+<li>完整入鏡的物件用多視角擴散或物件級 3D 補背面；</li>
+<li>被畫框切到的物件，則以「延伸成合理的身體」為目標，例如 amodal completion。</li>
+</ul>
+</li>
+<li><strong>物件內部的深度撕裂：</strong><ul>
+<li>以 SAM 部件為單位，檢查深度的連續性；</li>
+<li>或使用物件級深度先驗，例如動物的體型模板。</li>
+</ul>
+</li>
+<li><strong>遠景層：</strong> 天空與遠霧改為只旋轉的遠景層。</li>
+<li><strong>外圈清晰度：</strong> 外擴畫布分塊交給 SHARP，或改用更高解析度的前饋式重建。</li>
+<li><strong>可量化的評估：</strong><ul>
+<li>在有多視角真值的資料集（例如 ETH3D、DTU）上，計算新露出區域的 LPIPS 與深度誤差；</li>
+<li>加入使用者研究。</li>
+</ul>
+</li>
+<li><strong>更大角度：</strong> yaw ±40° 以上需要真正的物件側面，可以和第 1 點結合。</li>
+<li><strong>速度：</strong><ul>
+<li>VLM 解析與相機規劃目前合計約 67 s，可以改用更小的 VLM 或省略診斷渲染；</li>
+<li>背景板模型載入 56 s，可以常駐。</li>
+</ul>
+</li>
+</ol>
+<hr />
+<h2 id="9-demo">9. Demo</h2>
+<ul>
+<li><strong>拖曳比較頁：</strong> <code>outputs/viewer/index.html</code>。<ul>
+<li>SHARP 與 v3 並排，拖曳畫面即可轉動視角：左右是 yaw ±28°，上下是 pitch ±12°。</li>
+</ul>
+</li>
+<li><strong>3D 檔：</strong> <code>outputs/&lt;照片&gt;/scene.ply</code>，可用 SuperSplat 等 3DGS 檢視器開啟。</li>
+<li><strong><mark class="todo">待決定</mark>Demo 影片：</strong> 3–4 張照片，左右並排，以 −28° → +28° → 斜角的路徑錄製，每張 15–20 秒。<ul>
+<li>建議的照片：水車、廚房、雨傘、機車；鳥居可作為限制的例子。</li>
+</ul>
+</li>
+<li><strong><mark class="todo">待決定</mark>投影片：</strong> 參考的結構是：<ol>
+<li>問題圖（SHARP 在 ±28°）</li>
+<li>基礎論文</li>
+<li>流程圖</li>
+<li>3 個關鍵模組</li>
+<li>Demo 影片</li>
+<li>消融</li>
+<li>時間</li>
+<li>限制</li>
+<li>貢獻表</li>
+</ol>
+</li>
+</ul>
+<hr />
+<h2 id="10">10. 程式與模型來源（貢獻表草稿）</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th style="text-align: left;">部分</th>
+<th style="text-align: left;">來源</th>
+<th style="text-align: left;">本工作的修改</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">SHARP 模型與推論</td>
+<td style="text-align: left;">Apple ml-sharp（ICLR 2026 論文的官方程式，直接使用）</td>
+<td style="text-align: left;">包裝函式、深度注入介面</td>
+</tr>
+<tr>
+<td style="text-align: left;">Qwen3.5-4B、SAM 2.1、GeoCalib、LaMa</td>
+<td style="text-align: left;">官方權重與程式（直接使用）</td>
+<td style="text-align: left;">prompt 設計、幾何驗證</td>
+</tr>
+<tr>
+<td style="text-align: left;">FLUX.1 Fill、Qwen-Image-Edit</td>
+<td style="text-align: left;">官方權重；nunchaku 4-bit 推論</td>
+<td style="text-align: left;">遮罩、prompt、色調與深度接合</td>
+</tr>
+<tr>
+<td style="text-align: left;">3DGS 渲染</td>
+<td style="text-align: left;">gsplat</td>
+<td style="text-align: left;">無</td>
+</tr>
+<tr>
+<td style="text-align: left;">場景解析後的幾何檢查、相機規劃、轉動中心限制</td>
+<td style="text-align: left;">本工作</td>
+<td style="text-align: left;">—</td>
+</tr>
+<tr>
+<td style="text-align: left;">物件分層、隱藏背景、殘影移除、背面層</td>
+<td style="text-align: left;">本工作</td>
+<td style="text-align: left;">—</td>
+</tr>
+<tr>
+<td style="text-align: left;">骨架規則（圓盤、直立）</td>
+<td style="text-align: left;">本工作</td>
+<td style="text-align: left;">—</td>
+</tr>
+<tr>
+<td style="text-align: left;">背景板對齊、色調、抬升</td>
+<td style="text-align: left;">本工作</td>
+<td style="text-align: left;">—</td>
+</tr>
+<tr>
+<td style="text-align: left;">邊界兩圈擴展、深度比例場、深度下限、去暗角</td>
+<td style="text-align: left;">本工作</td>
+<td style="text-align: left;">—</td>
+</tr>
+<tr>
+<td style="text-align: left;">殘洞補圖（選用）</td>
+<td style="text-align: left;">改寫自並行開發的迭代補圖設計</td>
+<td style="text-align: left;">深度注入方式、只保留 0° 看不到的點</td>
+</tr>
+<tr>
+<td style="text-align: left;">拖曳比較頁、一鍵執行腳本</td>
+<td style="text-align: left;">本工作</td>
+<td style="text-align: left;">—</td>
+</tr>
+</tbody>
+</table></div>
+<p><mark class="todo">待補</mark>成員分工。</p>
+<hr />
+<h2 id="_2">參考文獻（主要，待補齊）</h2>
+<pre><code class="language-bibtex">@inproceedings{mescheder2026sharp,
+  title     = {Sharp Monocular View Synthesis in Less Than a Second},
+  author    = {Lars Mescheder and Wei Dong and Shiwei Li and Xuyang Bai and Marcel Santos and Peiyun Hu and Bruno Lecouat and Mingmin Zhen and Ama\&quot;{e}l Delaunoy and Tian Fang and Yanghai Tsin and Stephan R. Richter and Vladlen Koltun},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2026},
+  note      = {arXiv:2512.10685}
+}
+</code></pre>
+<p>其他模型與方法（FLUX.1 Fill、Qwen-Image-Edit、Qwen3.5、SAM 2、GeoCalib、LaMa、SVDQuant、3DGS、Zero123++、SEVA 等）的引用<mark class="todo">待補</mark>。</p>
+<h2 id="11_1">11. 待決定事項</h2>
+<ol>
+<li>論文主軸取「分層補全」或「保留 SHARP、只補缺」。前者偏方法，後者偏定位。</li>
+<li>消融採用開發輪次的累加格式（圖 7），或重跑「完整流程拿掉某個模組」的格式。</li>
+<li>是否補做與其他方法的同照片比較（FlashWorld 等），以及在有真值資料集上的定量評估。</li>
+<li>失敗案例的篇幅。建議保留圖 9，並在討論中說明原因。</li>
+<li>相關實驗（§7）放在正文或附錄。</li>
+<li>照片來源與授權標註。</li>
+</ol>
+<h2 id="_3">圖表清單</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th style="text-align: left;">圖</th>
+<th style="text-align: left;">檔案</th>
+<th style="text-align: left;">內容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">1</td>
+<td style="text-align: left;"><code>fig_pipeline.svg</code> / <code>.png</code></td>
+<td style="text-align: left;">流程圖</td>
+</tr>
+<tr>
+<td style="text-align: left;">2</td>
+<td style="text-align: left;"><code>fig_qualitative.jpg</code></td>
+<td style="text-align: left;">7 張照片 ±28° 定性比較</td>
+</tr>
+<tr>
+<td style="text-align: left;">3</td>
+<td style="text-align: left;"><code>fig_diagonal_views.jpg</code></td>
+<td style="text-align: left;">斜角視角</td>
+</tr>
+<tr>
+<td style="text-align: left;">4</td>
+<td style="text-align: left;"><code>fig_uncovered_vs_yaw.svg</code> / <code>.png</code></td>
+<td style="text-align: left;">未覆蓋比例隨 yaw 的變化</td>
+</tr>
+<tr>
+<td style="text-align: left;">5</td>
+<td style="text-align: left;"><code>fig_uncovered_per_photo.svg</code> / <code>.png</code></td>
+<td style="text-align: left;">各照片最差視角，含 v1、v2b</td>
+</tr>
+<tr>
+<td style="text-align: left;">6</td>
+<td style="text-align: left;"><code>fig_versions.jpg</code></td>
+<td style="text-align: left;">SHARP、v1、v2b、v3</td>
+</tr>
+<tr>
+<td style="text-align: left;">7</td>
+<td style="text-align: left;"><code>fig_rounds.jpg</code></td>
+<td style="text-align: left;">逐步加入模組</td>
+</tr>
+<tr>
+<td style="text-align: left;">8</td>
+<td style="text-align: left;"><code>fig_runtime.svg</code> / <code>.png</code></td>
+<td style="text-align: left;">各階段時間</td>
+</tr>
+<tr>
+<td style="text-align: left;">9</td>
+<td style="text-align: left;"><code>fig_failures.jpg</code></td>
+<td style="text-align: left;">失敗案例</td>
+</tr>
+<tr>
+<td style="text-align: left;">10</td>
+<td style="text-align: left;"><code>fig_alternatives.jpg</code></td>
+<td style="text-align: left;">物件側面的替代做法</td>
+</tr>
+<tr>
+<td style="text-align: left;">—</td>
+<td style="text-align: left;"><code>fig_modules.jpg</code></td>
+<td style="text-align: left;">中間結果：輸入、背景板、兩圈邊界、側面視角（<mark class="todo">待決定</mark>放在方法章節）</td>
+</tr>
+</tbody>
+</table></div></div></main>
+<footer><div class="text">v3（開發代號 L20）。圖中的數據取自 docs/metrics.json；照片在相同相機下渲染，SHARP 使用相同的轉動中心。</div></footer>
+</body></html>
