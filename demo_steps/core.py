@@ -445,7 +445,7 @@ def run_layered_core(
         keep = dedup_fn(scene.means, gs["means"], min_dist) if cfg.dedup_generated else np.ones(len(gs["means"]), bool)
         tags = _append(scene, tags, _subset(gs, keep), TAG_GENERATED)
         rep.setdefault("_groups", []).append((1, int(keep.sum())))
-        rep["seam"].update(info_s, n_lifted=int(keep.sum()))
+        rep["seam"].update(info_s, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()))
     if completer is not None and any(margins.values()):
         canvas, cmask = make_outpaint_canvas(rgb_u8, margins)
         img_a, info_a = completer.complete(canvas, cmask, prompt_a)
@@ -473,7 +473,7 @@ def run_layered_core(
         tag_a = np.where((far_depth is not None) & (ga["means"][:, 2] >= 0.9 * (far_depth or np.inf)), TAG_FAR_FIELD, TAG_GENERATED)
         tags = _append(scene, tags, ga, tag_a)
         rep.setdefault("_groups", []).append((2, len(ga["means"])))
-        rep["layer_A"] = dict(info_a, n_lifted=int(keep.sum()), canvas_hw=list(canvas.shape[:2]))
+        rep["layer_A"] = dict(info_a, n_lifted=int(keep.sum()), n_dedup_dropped=int((~keep).sum()), canvas_hw=list(canvas.shape[:2]))
         rep["layer_A"]["zero_view_est"] = est_a
         ring = np.ones((H, W), bool)
         ring[2:-2, 2:-2] = False

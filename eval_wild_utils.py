@@ -75,20 +75,74 @@ def scene_list_report(res: dict) -> str:
     return "\n".join(lines)
 
 
-def evaluate_targets(targets: list[dict], methods: list[str], render: Callable, scorers: dict[str, Callable]) -> list[dict]:
-    """render(method, target) -> (rgb_u8, covered); scorers[scope](pred, covered, gt) -> metric dict."""
+def composite_outside(pred: np.ndarray, gt: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """pred inside mask, GT elsewhere: perceptual metrics then see no error outside the mask."""
+    return np.where(np.asarray(mask, bool)[..., None], pred, gt).astype(np.uint8)
+
+
+def masked_psnr(pred: np.ndarray, gt: np.ndarray, mask: np.ndarray) -> float | None:
+    m = np.asarray(mask, bool)
+    if not m.any():
+        return None
+    mse = float(((pred.astype(np.float64) - gt.astype(np.float64))[m] ** 2).mean())
+    return 10.0 * float(np.log10(255.0 ** 2 / max(mse, 1e-10)))
+
+
+def evaluate_targets(targets: list[dict], methods: list[str], render: Callable, scorers: dict[str, Callable],
+                     common: tuple[str, ...] | None = None, common_scorer: Callable | None = None) -> list[dict]:
+    """render(method, target) -> (rgb_u8, covered); scorers[scope](pred, covered, gt) -> metric dict.
+
+    common: methods whose covered pixels are intersected; every method is then also scored on that
+    mask with common_scorer(pred, mask, gt) under the "common" scope (holes of either side excluded)."""
     recs = []
     for t in targets:
         rec = dict(target_angle=t["target_angle"], angle=round(float(t["angle"]), 2), fid=int(t["fid"]))
         for scope in scorers:
             rec[scope] = {}
+        out = {m: render(m, t) for m in methods}
         for m in methods:
-            pred, covered = render(m, t)
+            pred, covered = out[m]
             for scope, fn in scorers.items():
                 gt_args = (t["rgb"], t["mask"]) if scope == "object" else (t["rgb"],)
                 rec[scope][m] = fn(pred, covered, *gt_args)
+        if common and common_scorer is not None:
+            mask = np.logical_and.reduce([np.asarray(out[m][1], bool) for m in common])
+            rec["common"] = {m: common_scorer(out[m][0], mask, t["rgb"]) for m in methods}
+            rec["common_frac"] = round(float(mask.mean()), 4)
         recs.append(rec)
     return recs
+
+
+def scene_done(methods: list[str], scopes: tuple[str, ...] = ("full_frame",)) -> Callable[[dict], bool]:
+    """A scene result counts as done only if every target has every scope for every method
+    (results from an older run without the new scope or method are redone, from the cached .ply)."""
+    def done(r: dict) -> bool:
+        return all(all(m in t.get(sc, {}) for sc in scopes for m in methods) for t in r.get("targets", []))
+    return done
+
+
+def dedup_counts(report: dict) -> dict:
+    """Generated points the 3% dedup dropped, per group, from layered_report.json."""
+    out, total, gen = {}, 0, 0
+    for key in ("layer_B", "seam", "layer_A"):
+        r = report.get(key)
+        if not isinstance(r, dict) or "n_lifted" not in r:
+            continue
+        d = int(r.get("n_dedup_dropped", 0))
+        out[key] = d
+        total += d
+        gen += int(r["n_lifted"]) + d
+    return dict(total=total, generated=gen, frac=total / gen if gen else 0.0, **out)
+
+
+def dedup_report(results: dict) -> str:
+    rows = [(short_name(s), r["dedup"]) for s, r in results.items() if r.get("dedup")]
+    if not rows:
+        return ""
+    tot = np.array([d["total"] for _, d in rows], float)
+    frac = np.array([d.get("frac", 0.0) for _, d in rows], float)
+    return (f"final+dedup: generated points dropped by the 3% dedup, mean {tot.mean():.0f} ({100 * frac.mean():.0f}% of generated); "
+            + ", ".join(f"{s} {d['total']}" for s, d in rows))
 
 
 def _write(path: Path, obj) -> None:
@@ -97,7 +151,16 @@ def _write(path: Path, obj) -> None:
     tmp.replace(path)  # a crash mid-write never leaves a broken results.json
 
 
-def run_scenes(scenes: list[str], results_path: Path, process: Callable[[str], dict], log=print) -> dict:
+def error_text(e: BaseException, frames: int = 3) -> str:
+    """'KeyError: None (at core.py:123 in f <- x.py:9 in g)': innermost frames first, so a bare
+    message still says where it came from."""
+    tb = traceback.extract_tb(e.__traceback__)[-frames:][::-1]
+    where = " <- ".join(f"{Path(f.filename).name}:{f.lineno} in {f.name}" for f in tb)
+    return f"{type(e).__name__}: {e}" + (f" (at {where})" if where else "")
+
+
+def run_scenes(scenes: list[str], results_path: Path, process: Callable[[str], dict], log=print,
+               done: Callable[[dict], bool] | None = None) -> dict:
     """Run process(scene) for every scene not in results.json yet, saving after each one.
 
     A scene that raises is recorded in errors.json (next to results.json) and retried on the next run;
@@ -110,15 +173,15 @@ def run_scenes(scenes: list[str], results_path: Path, process: Callable[[str], d
     errors = {k: v for k, v in errors.items() if k in scenes}  # e.g. old bare-name failures from before the name fix
     _write(err_path, errors)
     for scene in scenes:
-        if scene in results:
+        if scene in results and (done is None or done(results[scene])):
             log(f"skip {scene} (done)")
             continue
         try:
             results[scene] = process(scene)
         except Exception as e:  # noqa: BLE001 - one bad scene must not stop the other nine
-            errors[scene] = f"{type(e).__name__}: {e}"
+            errors[scene] = error_text(e)
             _write(err_path, errors)
-            log(f"FAILED {scene}: {errors[scene]}\n{traceback.format_exc(limit=3)}")
+            log(f"FAILED {scene}: {errors[scene]}\n{traceback.format_exc()}")
             continue
         errors.pop(scene, None)
         _write(results_path, results)
@@ -130,15 +193,19 @@ def _fmt(v, nd):
     return "-" if v is None else f"{v:.{nd}f}"
 
 
-def summary_table(results: dict, methods: list[str], angles: list[float], labels: dict | None = None, scope: str = "full_frame") -> str:
-    """Per scene x target angle x method (with the actual angle), then mean ± std per angle and the
-    paired difference of the last method against the first."""
+def summary_table(results: dict, methods: list[str], angles: list[float], labels: dict | None = None, scope: str = "full_frame",
+                  diffs: list[tuple[str, str]] | None = None, rows: bool = True) -> str:
+    """Per scene x target angle x method (with the actual angle, if rows), then mean ± std per angle and
+    the paired difference for each (ours, base) in diffs (default: last method against the first)."""
     labels = labels or {}
     lab = {m: labels.get(m, m) for m in methods}
-    w = max(len(v) for v in lab.values())
+    diffs = diffs if diffs is not None else ([(methods[-1], methods[0])] if len(methods) >= 2 else [])
+    w = max([len(v) for v in lab.values()] + [len(lab[o] + "-" + lab[b]) - 5 for o, b in diffs])
     head = "  ".join(f"{name:>6}" for _, name, _ in METRICS)
-    lines = [f"WildRGB-D cup, {scope.replace('_', ' ')} (LPIPS, DISTS lower is better and primary; PSNR higher is better)",
-             f"{'scene':<10} {'tgt':>3} {'actual':>6}  {'method':<{w}}  {head}"]
+    title = {"full_frame": "full frame", "common": "common coverage (only pixels both SHARP and final cover; cov = that share of the frame)"}
+    lines = [f"WildRGB-D cup, {title.get(scope, scope.replace('_', ' '))} (LPIPS, DISTS lower is better and primary; PSNR higher is better)"]
+    if rows:
+        lines.append(f"{'scene':<10} {'tgt':>3} {'actual':>6}  {'method':<{w}}  {head}")
     missing = []
     per = {a: {m: [] for m in methods} for a in angles}
     for scene, s in results.items():
@@ -153,8 +220,9 @@ def summary_table(results: dict, methods: list[str], angles: list[float], labels
                 if sc is None:
                     continue
                 per[a][m].append(sc)
-                vals = "  ".join(f"{_fmt(sc.get(k), nd):>6}" for k, _, nd in METRICS)
-                lines.append(f"{short_name(scene):<10} {a:>3g} {r['angle']:>6.1f}  {lab[m]:<{w}}  {vals}")
+                if rows:
+                    vals = "  ".join(f"{_fmt(sc.get(k), nd):>6}" for k, _, nd in METRICS)
+                    lines.append(f"{short_name(scene):<10} {a:>3g} {r['angle']:>6.1f}  {lab[m]:<{w}}  {vals}")
     lines.append("")
     lines.append(f"{'':<10} {'tgt':>3}  {'method':<{w}}  {'n':>4}  " + "  ".join(f"{name + ' mean±std':>15}" for _, name, _ in METRICS))
     for a in angles:
@@ -164,31 +232,32 @@ def summary_table(results: dict, methods: list[str], angles: list[float], labels
                 continue
             cells = []
             for k, _, nd in METRICS:
-                x = np.array([d.get(k, np.nan) for d in v], float)
-                sd = float(np.std(x, ddof=1)) if len(x) > 1 else 0.0
-                cells.append(f"{np.mean(x):.{nd}f}±{sd:.{nd}f}".rjust(15))
+                x = np.array([np.nan if d.get(k) is None else d[k] for d in v], float)
+                sd = float(np.nanstd(x, ddof=1)) if np.isfinite(x).sum() > 1 else 0.0
+                cells.append(f"{np.nanmean(x):.{nd}f}±{sd:.{nd}f}".rjust(15))
             lines.append(f"{'mean':<10} {a:>3g}  {lab[m]:<{w}}  n={len(v):<2}  " + "  ".join(cells))
-        if len(methods) >= 2 and per[a][methods[0]] and per[a][methods[-1]]:
-            base, ours = methods[0], methods[-1]
+        for ours, base in diffs:
             pairs = []
             for s in results.values():
                 for r in s.get("targets", []):
                     sc = r.get(scope, {})
                     if float(r["target_angle"]) == float(a) and base in sc and ours in sc:
                         pairs.append((sc[base], sc[ours]))
+            if not pairs:
+                continue
             cells, better = [], 0
             for k, _, nd in METRICS:
-                d = np.array([o.get(k, np.nan) - b.get(k, np.nan) for b, o in pairs], float)
-                sd = float(np.std(d, ddof=1)) if len(d) > 1 else 0.0
-                cells.append(f"{np.mean(d):+.{nd}f}±{sd:.{nd}f}".rjust(15))
+                d = np.array([np.nan if o.get(k) is None or b.get(k) is None else o[k] - b[k] for b, o in pairs], float)
+                sd = float(np.nanstd(d, ddof=1)) if np.isfinite(d).sum() > 1 else 0.0
+                cells.append(f"{np.nanmean(d):+.{nd}f}±{sd:.{nd}f}".rjust(15))
                 if k == "lpips":
                     better = int((d < 0).sum())
-            lines.append(f"{'diff':<10} {a:>3g}  {lab[ours] + '-' + lab[base]} n={len(pairs)}  " + "  ".join(cells)
+            lines.append(f"{'diff':<10} {a:>3g}  {(lab[ours] + '-' + lab[base]):<{w}} n={len(pairs)}  " + "  ".join(cells)
                          + f"  LPIPS better {better}/{len(pairs)}")
-    if missing:
+    if missing and rows:
         lines.append("missing (no GT frame near the target angle): " + ", ".join(missing))
     secs = [s.get("seconds") for s in results.values() if s.get("seconds")]
-    if secs:
+    if secs and rows:
         lines.append(f"scenes={len(results)}, seconds per scene: mean {np.mean(secs):.0f}, max {np.max(secs):.0f}")
     return "\n".join(lines)
 
