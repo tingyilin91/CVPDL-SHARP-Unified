@@ -181,6 +181,14 @@ scripts\run_eval_wild.cmd
 - 一次跑一個場景；每個場景的 SHARP 與 final `.ply` 都存起來，`results.json` 每跑完一個場景就存。當掉後再跑同一個指令會跳過完成的場景；某場景出錯會記在 `errors.json`、繼續下一個，下次重跑。
 - 輸出（`outputs\eval_wild_min`）：`eval_summary.txt`（每場景×角度×方法一行，再來每個角度的平均±標準差與 final−SHARP 配對差），`<scene>_pm12.jpg`（SHARP/final 在 ±12°），`<scene>_gt_compare.jpg`（GT/SHARP/final）。
 
+### 6c. 提案補充（2026-12-16，筆電一鍵）
+```bat
+scripts\run_proposal_extras.cmd
+```
+需要先跑過 6b（讀它快取的 `.ply`）。兩件事：
+- **重新評分（不重新生成）**：`eval_wild_min.py --rescore` 用快取的 SHARP / final / final+dedup，在 GT 影格原解析度算分（原本會縮到長邊 512），多 SSIM 欄，再多一張「新露出區」表（final 有畫面、SHARP 是破洞的像素，對 GT 比；PSNR 只算區內，LPIPS/DISTS/SSIM 在區外貼 GT，所以差距會隨區域大小變大）。輸出 `results_fullres.json`、`errors_fullres.json`、`eval_summary_fullres.txt`；原本的 `results.json` 與 `eval_summary.txt` 不動。
+- **SHARP_DEMO 式對照頁**：`make_demo_page.py` 從 `SHARP_DEMO/SHARP_DEMO.html` 取出九張照片（頁面內嵌的 660 px 版），每張跑 SHARP 與最小模式，畫 −12°…+12° 共 25 格（每格 1°），輸出 `outputs\demo_page\index.html`（三欄：SHARP、SHARP_DEMO 原頁結果、我們的版本）、每張一支並排 mp4 和一張 ±12° 靜態圖，`demo_summary.txt` 列每張的破洞比例。SHARP_DEMO 那欄還用了形狀深度修正、橡皮布切割與遠景層，最小模式沒開，所以有些照片那欄可能比我們好。`--photos 資料夾` 可加自己的照片（檔名 `<slug>_o.jpg` 會取代同名的示範照片，例如原解析度原圖），`--only 7C208750,w2_horses` 只跑幾張；一張新照片約 6 分鐘，跑完的會跳過。
+
 ## 7. 還沒驗證的地方（雲端沒有 GPU）
 - CPU 測試涵蓋第 2–8 步的幾何與流程、顯存工具（量化選擇、模型輪替、峰值紀錄、prompt 快取）與 preset；
   接 SHARP、gsplat 與真模型的程式只確認過能編譯。

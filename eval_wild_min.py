@@ -11,6 +11,13 @@ Outputs in -o: results.json, errors.json, eval_summary.txt (also printed), <scen
 2026-12-16: a third row "final+dedup" (the same minimal mode with --dedup-generated, cached as
 <scene>_dedup.ply) and a "common" scope (only pixels both SHARP and final cover) are added; scenes
 from an older run are redone from the cached SHARP/final .ply, so only the new parts are computed.
+
+--rescore (2026-12-16, proposal): no generation at all. The cached SHARP / final / final+dedup .ply of
+every scene in results.json are rendered again and scored at the frames' native resolution (the
+default scorer downsizes to 512 px on the long side), with SSIM, the common-coverage scope and a
+"revealed" scope (pixels final covers and SHARP does not: the newly revealed background, vs GT).
+Writes results_fullres.json, errors_fullres.json and eval_summary_fullres.txt; the 512 px results and
+eval_summary.txt are left as they are.
 """
 
 from __future__ import annotations
@@ -36,9 +43,10 @@ from sharp.utils.gaussians import apply_transform, load_ply, save_ply
 from cvpdl_utils import squeeze_gs
 from demo_steps.camera_path import video_w2c
 from demo_steps.cli import apply_preset, build_configs, demo_options, pop_demo_kwargs
+import eval_wildrgbd_cvpdl as ewc
 from eval_wild_utils import (
     composite_outside, compose_still, dedup_counts, dedup_report, evaluate_targets, masked_psnr, parse_scenes, resolve_scenes,
-    run_scenes, scene_done, scene_list_report, summary_table,
+    run_scenes, scene_done, scene_list_report, short_name, summary_table,
 )
 from eval_wildrgbd_cvpdl import PARTS, load_wildrgbd_scene, object_front_mask, render_target_view, score_full_frame, score_object_mask
 from remote_zip import RemoteSplitZip
@@ -51,11 +59,25 @@ LABELS = {"sharp": "SHARP", "demo": "final", "dedup": "final+dedup"}
 DIFFS = [("demo", "sharp"), ("dedup", "demo")]
 
 
-def score_common(pred: np.ndarray, mask: np.ndarray, gt: np.ndarray) -> dict:
-    """LPIPS/DISTS with GT pasted outside the common mask (no error there), PSNR over the mask only."""
-    d = score_full_frame(composite_outside(pred, gt, mask), mask, gt)
+REGIONS = {"revealed": lambda cov: cov["demo"] & ~cov["sharp"]}  # newly revealed background (final has it, SHARP has a hole)
+
+
+def score_common(pred: np.ndarray, mask: np.ndarray, gt: np.ndarray, full_frame=score_full_frame) -> dict:
+    """LPIPS/DISTS/SSIM with GT pasted outside the mask (no error there), PSNR over the mask only."""
+    d = full_frame(composite_outside(pred, gt, mask), mask, gt)
     d["psnr"] = masked_psnr(pred, gt, mask)
     return d
+
+
+def score_full_res(pred: np.ndarray, covered: np.ndarray, gt: np.ndarray) -> dict:
+    """score_full_frame without the 512 px downsizing: metrics at the GT frame's own resolution."""
+    def t(x):
+        return torch.from_numpy(np.ascontiguousarray(x)).float().div(255.0).permute(2, 0, 1)[None].to(ewc.METRIC_DEV)
+    return ewc._score_tensors(t(pred), t(gt), float(np.asarray(covered, bool).mean()))
+
+
+def score_common_full_res(pred: np.ndarray, mask: np.ndarray, gt: np.ndarray) -> dict:
+    return score_common(pred, mask, gt, full_frame=score_full_res)
 
 
 @click.command()
@@ -66,19 +88,24 @@ def score_common(pred: np.ndarray, mask: np.ndarray, gt: np.ndarray) -> dict:
 @click.option("--scene-list", type=str, default="16-25", show_default=True, help="e.g. 16-25, scene_019,scene_025, or first:10 (the first 10 val scenes, like --scenes 10)")
 @click.option("--target-angles", type=str, default="5,12,30", show_default=True)
 @click.option("--still-yaw", type=float, default=12.0, show_default=True)
-@click.option("--summary-only", is_flag=True, help="only rebuild eval_summary.txt from results.json")
+@click.option("--summary-only", is_flag=True, help="only rebuild eval_summary.txt (with --rescore: eval_summary_fullres.txt)")
+@click.option("--rescore", is_flag=True, help="no generation: score the cached .ply of the scenes in results.json at full resolution, "
+              "with SSIM and the newly revealed region (results_fullres.json, eval_summary_fullres.txt)")
 @click.option("--dedup-ablation/--no-dedup-ablation", default=True, show_default=True,
               help="add the final+dedup row (minimal mode with --dedup-generated)")
 @click.option("--demo-yaw-range", type=float, default=12.0, show_default=True)
 @demo_options
 @click.pass_context
-def main(ctx, sharp_ckpt, output_dir, data_dir, scene_list, target_angles, still_yaw, summary_only, dedup_ablation, demo_yaw_range, **demo_kw):
+def main(ctx, sharp_ckpt, output_dir, data_dir, scene_list, target_angles, still_yaw, summary_only, rescore, dedup_ablation, demo_yaw_range, **demo_kw):
     logging_utils.configure(logging.INFO)
     output_dir.mkdir(parents=True, exist_ok=True)
     angles = [float(a) for a in target_angles.split(",") if a.strip()]
     scenes = parse_scenes(scene_list)
     methods = METHODS if dedup_ablation else METHODS[:2]
     results_path = output_dir / "results.json"
+    if rescore:
+        rescore_cached(output_dir, data_dir, angles, methods, summary_only=summary_only)
+        return
     if summary_only:
         _write_summary(json.loads(results_path.read_text(encoding="utf-8")), angles, output_dir, methods)
         return
@@ -205,6 +232,97 @@ def main(ctx, sharp_ckpt, output_dir, data_dir, scene_list, target_angles, still
     done = scene_done(methods, scopes=("full_frame", "common"))
     results = run_scenes(sel["resolved"], results_path, process, log=LOGGER.info, done=done)
     _write_summary(results, angles, output_dir, methods)
+
+
+def rescore_cached(output_dir: Path, data_dir: Path, angles: list[float], methods: list[str], summary_only: bool = False) -> None:
+    """Full-resolution rescoring of the cached .ply (see the module docstring)."""
+    out_json = output_dir / "results_fullres.json"
+    if summary_only:
+        _write_fullres_summary(json.loads(out_json.read_text(encoding="utf-8")), angles, output_dir, methods)
+        return
+    old_path = output_dir / "results.json"
+    if not old_path.exists():
+        raise SystemExit(f"no results.json in {output_dir}: run eval_wild_min.py once without --rescore first")
+    scenes = [s for s, r in json.loads(old_path.read_text(encoding="utf-8")).items() if r.get("targets")]
+    if not torch.cuda.is_available():
+        raise SystemExit("needs a CUDA GPU (gsplat rendering)")
+    device = torch.device("cuda")
+    z = RemoteSplitZip(PARTS, data_dir)
+    print(f"rescoring {len(scenes)} scenes from the cached .ply at full resolution: " + ", ".join(short_name(s) for s in scenes))
+
+    def process(scene: str) -> dict:
+        t0 = time.time()
+        safe = scene.replace("/", "_")
+        d = output_dir / safe
+        plys = {"sharp": d / f"{safe}_sharp.ply", "demo": d / f"{safe}_final.ply", "dedup": d / f"{safe}_dedup.ply"}
+        missing = [LABELS[m] for m in methods if not plys[m].exists()]
+        if missing:
+            raise FileNotFoundError("no cached .ply for " + ", ".join(missing) + " (run without --rescore first)")
+        sd = load_wildrgbd_scene(z, scene, data_dir / "cup", target_angles=angles)
+        if not sd["targets"]:
+            return dict(targets=[], seconds=round(time.time() - t0, 1), note="no target frames")
+        k = sd["k"]
+        h, w = sd["depth0"].shape
+        f0 = float(k[0, 0])
+        raw = {}
+        for m in methods:
+            g_cpu, mt = load_ply(plys[m])
+            raw[m] = g_cpu.to(device)
+            if m == "sharp":
+                meta = mt
+        g0 = raw["sharp"]
+        front0 = object_front_mask(g0, sd["mask0"], f0)  # same GT metric scale as the 512 px run
+        z_sharp = float(squeeze_gs(g0)[0][front0, 2].median().item())
+        gt_d = sd["depth0"][sd["mask0"] & (sd["depth0"] > 0)]
+        scale = float(np.median(gt_d)) / max(z_sharp, 1e-4)
+        s_mat = torch.cat([torch.eye(3, device=device) * scale, torch.zeros(3, 1, device=device)], dim=1)
+        scaled = {m: apply_transform(raw[m], s_mat) for m in methods}
+        rend = gsplat.GSplatRenderer(color_space=meta.color_space)
+
+        def render(m, t):
+            w2c = torch.from_numpy(t["rel"]).float().to(device)
+            return render_target_view(scaled[m], w2c, k, w, h, "gsplat", meta.color_space, rend)
+
+        recs = evaluate_targets(sd["targets"], methods, render, {"full_frame": score_full_res},
+                                common=("sharp", "demo"), common_scorer=score_common_full_res, regions=REGIONS)
+        for r in recs:
+            r["size"] = [w, h]
+        rec = dict(scale=scale, targets=recs, seconds=round(time.time() - t0, 1))
+        dj = d / f"{safe}_dedup.json"
+        if "dedup" in methods and dj.exists():
+            rec["dedup"] = json.loads(dj.read_text(encoding="utf-8")).get("dedup")
+        del raw, scaled, g0
+        gc.collect()
+        torch.cuda.empty_cache()
+        return rec
+
+    results = run_scenes(scenes, out_json, process, log=LOGGER.info, done=scene_done(methods, scopes=("full_frame", "common")))
+    _write_fullres_summary(results, angles, output_dir, methods)
+
+
+def fullres_summary(results: dict, angles: list[float], methods: list[str] = METHODS, errors: dict | None = None) -> str:
+    diffs = [d for d in DIFFS if d[0] in methods and d[1] in methods]
+    sizes = sorted({tuple(t["size"]) for r in results.values() for t in r.get("targets", []) if t.get("size")})
+    text = "Full resolution (" + (", ".join(f"{w}x{h}" for w, h in sizes) or "native") + "), no 512 px downsizing.\n"
+    text += summary_table(results, methods, angles, labels=LABELS, diffs=diffs)
+    for scope in ("common", "revealed"):
+        text += "\n\n" + summary_table(results, methods, angles, labels=LABELS, scope=scope, diffs=diffs, rows=False)
+    text += ("\nrevealed: LPIPS/DISTS/SSIM are on the frame with GT outside the region, so their gaps grow with cov; "
+             "PSNR is over the region only. SHARP has no points there, so its row is the cost of the hole.")
+    dr = dedup_report(results)
+    if dr:
+        text += "\n" + dr
+    if errors:
+        text += "\nfailed (rerun the same command to retry): " + "; ".join(f"{s}: {e}" for s, e in errors.items())
+    return text
+
+
+def _write_fullres_summary(results: dict, angles: list[float], output_dir: Path, methods: list[str] = METHODS) -> None:
+    err = output_dir / "errors_fullres.json"
+    errors = json.loads(err.read_text(encoding="utf-8")) if err.exists() else {}
+    text = fullres_summary(results, angles, methods, errors)
+    (output_dir / "eval_summary_fullres.txt").write_text(text + "\n", encoding="utf-8")
+    print(text)
 
 
 def _write_summary(results: dict, angles: list[float], output_dir: Path, methods: list[str] = METHODS) -> None:

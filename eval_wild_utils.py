@@ -12,7 +12,7 @@ from typing import Callable
 
 import numpy as np
 
-METRICS = (("lpips", "LPIPS", 3), ("dists", "DISTS", 3), ("psnr", "PSNR", 2), ("coverage", "cov", 2))
+METRICS = (("lpips", "LPIPS", 3), ("dists", "DISTS", 3), ("psnr", "PSNR", 2), ("ssim", "SSIM", 3), ("coverage", "cov", 2))
 LOWER_BETTER = {"lpips", "dists"}
 
 
@@ -89,11 +89,17 @@ def masked_psnr(pred: np.ndarray, gt: np.ndarray, mask: np.ndarray) -> float | N
 
 
 def evaluate_targets(targets: list[dict], methods: list[str], render: Callable, scorers: dict[str, Callable],
-                     common: tuple[str, ...] | None = None, common_scorer: Callable | None = None) -> list[dict]:
+                     common: tuple[str, ...] | None = None, common_scorer: Callable | None = None,
+                     regions: dict[str, Callable] | None = None) -> list[dict]:
     """render(method, target) -> (rgb_u8, covered); scorers[scope](pred, covered, gt) -> metric dict.
 
     common: methods whose covered pixels are intersected; every method is then also scored on that
-    mask with common_scorer(pred, mask, gt) under the "common" scope (holes of either side excluded)."""
+    mask with common_scorer(pred, mask, gt) under the "common" scope (holes of either side excluded).
+    regions: name -> fn(covered by method) -> mask, scored the same way (e.g. revealed = final & ~SHARP);
+    an empty mask is left out (rec[name] = {}), its share of the frame is rec[name + "_frac"]."""
+    regions = dict(regions or {})
+    if common:
+        regions = {"common": lambda cov: np.logical_and.reduce([cov[m] for m in common]), **regions}
     recs = []
     for t in targets:
         rec = dict(target_angle=t["target_angle"], angle=round(float(t["angle"]), 2), fid=int(t["fid"]))
@@ -105,10 +111,12 @@ def evaluate_targets(targets: list[dict], methods: list[str], render: Callable, 
             for scope, fn in scorers.items():
                 gt_args = (t["rgb"], t["mask"]) if scope == "object" else (t["rgb"],)
                 rec[scope][m] = fn(pred, covered, *gt_args)
-        if common and common_scorer is not None:
-            mask = np.logical_and.reduce([np.asarray(out[m][1], bool) for m in common])
-            rec["common"] = {m: common_scorer(out[m][0], mask, t["rgb"]) for m in methods}
-            rec["common_frac"] = round(float(mask.mean()), 4)
+        if regions and common_scorer is not None:
+            cov = {m: np.asarray(out[m][1], bool) for m in methods}
+            for name, fn in regions.items():
+                mask = np.asarray(fn(cov), bool)
+                rec[name] = {m: common_scorer(out[m][0], mask, t["rgb"]) for m in methods} if mask.any() else {}
+                rec[name + "_frac"] = round(float(mask.mean()), 4)
         recs.append(rec)
     return recs
 
@@ -159,6 +167,13 @@ def error_text(e: BaseException, frames: int = 3) -> str:
     return f"{type(e).__name__}: {e}" + (f" (at {where})" if where else "")
 
 
+def errors_path(results_path: Path) -> Path:
+    """results.json -> errors.json, results_fullres.json -> errors_fullres.json (one per kind of run)."""
+    results_path = Path(results_path)
+    name = results_path.name
+    return results_path.with_name(name.replace("results", "errors", 1) if "results" in name else "errors.json")
+
+
 def run_scenes(scenes: list[str], results_path: Path, process: Callable[[str], dict], log=print,
                done: Callable[[dict], bool] | None = None) -> dict:
     """Run process(scene) for every scene not in results.json yet, saving after each one.
@@ -168,7 +183,7 @@ def run_scenes(scenes: list[str], results_path: Path, process: Callable[[str], d
     """
     results_path = Path(results_path)
     results = json.loads(results_path.read_text(encoding="utf-8")) if results_path.exists() else {}
-    err_path = results_path.parent / "errors.json"
+    err_path = errors_path(results_path)
     errors = json.loads(err_path.read_text(encoding="utf-8")) if err_path.exists() else {}
     errors = {k: v for k, v in errors.items() if k in scenes}  # e.g. old bare-name failures from before the name fix
     _write(err_path, errors)
@@ -202,7 +217,8 @@ def summary_table(results: dict, methods: list[str], angles: list[float], labels
     diffs = diffs if diffs is not None else ([(methods[-1], methods[0])] if len(methods) >= 2 else [])
     w = max([len(v) for v in lab.values()] + [len(lab[o] + "-" + lab[b]) - 5 for o, b in diffs])
     head = "  ".join(f"{name:>6}" for _, name, _ in METRICS)
-    title = {"full_frame": "full frame", "common": "common coverage (only pixels both SHARP and final cover; cov = that share of the frame)"}
+    title = {"full_frame": "full frame", "common": "common coverage (only pixels both SHARP and final cover; cov = that share of the frame)",
+             "revealed": "newly revealed (pixels final covers and SHARP does not; cov = that share of the frame, empty targets left out)"}
     lines = [f"WildRGB-D cup, {title.get(scope, scope.replace('_', ' '))} (LPIPS, DISTS lower is better and primary; PSNR higher is better)"]
     if rows:
         lines.append(f"{'scene':<10} {'tgt':>3} {'actual':>6}  {'method':<{w}}  {head}")
@@ -233,6 +249,9 @@ def summary_table(results: dict, methods: list[str], angles: list[float], labels
             cells = []
             for k, _, nd in METRICS:
                 x = np.array([np.nan if d.get(k) is None else d[k] for d in v], float)
+                if not np.isfinite(x).any():
+                    cells.append("-".rjust(15))
+                    continue
                 sd = float(np.nanstd(x, ddof=1)) if np.isfinite(x).sum() > 1 else 0.0
                 cells.append(f"{np.nanmean(x):.{nd}f}±{sd:.{nd}f}".rjust(15))
             lines.append(f"{'mean':<10} {a:>3g}  {lab[m]:<{w}}  n={len(v):<2}  " + "  ".join(cells))
@@ -248,6 +267,9 @@ def summary_table(results: dict, methods: list[str], angles: list[float], labels
             cells, better = [], 0
             for k, _, nd in METRICS:
                 d = np.array([np.nan if o.get(k) is None or b.get(k) is None else o[k] - b[k] for b, o in pairs], float)
+                if not np.isfinite(d).any():
+                    cells.append("-".rjust(15))
+                    continue
                 sd = float(np.nanstd(d, ddof=1)) if np.isfinite(d).sum() > 1 else 0.0
                 cells.append(f"{np.nanmean(d):+.{nd}f}±{sd:.{nd}f}".rjust(15))
                 if k == "lpips":
